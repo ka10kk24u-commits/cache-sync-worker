@@ -5,7 +5,9 @@
   "pc_pack_value": 15.0,
   "diamond_rate": 0.8,
   "sell_net_rate": 0.9,
-  "alerted_history": {},
+  "alerted_history": {
+    "35": 96.58
+  },
   "known_pool_ids": [
     19,
     24,
