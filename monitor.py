@@ -1,0 +1,1502 @@
+import os
+import re
+import copy
+import math
+import time
+import json
+import signal
+import threading
+import html as html_lib
+import subprocess
+import requests
+from curl_cffi import requests as cffi_requests
+from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from market_prices import (
+    MarketPriceCache,
+    MARKET_FILE,
+    EP,
+    TARGET_HEADERS,
+    make_card_key,
+    clean_card_name,
+    is_voucher_card,
+    is_bulk_card,
+)
+
+# 從環境變數安全讀取金鑰
+TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
+TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+
+# 雲端運行參數設定
+SCAN_INTERVAL_SEC = 60          # 每 60 秒掃描一次
+MARKET_RELOAD_INTERVAL_SEC = 900  # 每 15 分鐘熱更新一次快取表
+RUN_DURATION_MINUTES = 350      # 單次任務持續運行 350 分鐘
+STATE_FILE = "state.json"       # 跨班次持久化記憶檔案
+
+HK_TZ = timezone(timedelta(hours=8))
+
+API_HEADERS = TARGET_HEADERS
+
+# 預設狀態設定
+DEFAULT_STATE = {
+    "muted_pool_ids": [],
+    "alarm_roi_threshold": 95.0,
+    "alarm_delta_roi": 6.0,
+    "pc_pack_value": 15.0,
+    "diamond_rate": 0.80,
+    "sell_net_rate": 0.90,
+    "alerted_history": {},
+    "known_pool_ids": []
+}
+
+
+def redact_log(msg) -> str:
+    s = str(msg or "")
+    for secret in (
+        TG_BOT_TOKEN,
+        TG_CHAT_ID,
+        EP.get("api_list", ""),
+        EP.get("api_detail", ""),
+        EP.get("web_base", ""),
+        EP.get("mkt_base", ""),
+    ):
+        if secret and len(secret) >= 4:
+            s = s.replace(secret, "***")
+    s = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot***", s)
+    return s
+
+
+def safe_print(msg) -> None:
+    print(redact_log(msg))
+
+
+def pool_url(pid) -> str:
+    return EP["pool_link"].format(pid=pid)
+
+
+def esc(text) -> str:
+    """安全跳脫 Telegram HTML 特殊字元 (&, <, >)"""
+    return html_lib.escape(str(text or ""), quote=False)
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        s = str(val).replace(",", "").strip()
+        if not s:
+            return default
+        v = float(s)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def load_state() -> dict:
+    """載入 state.json，若檔案不存在或格式毀損則使用預設值"""
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                state = copy.deepcopy(DEFAULT_STATE)
+                if isinstance(data, dict):
+                    state.update(data)
+                state["muted_pool_ids"] = [int(x) for x in (state.get("muted_pool_ids") or [])]
+                state["alarm_roi_threshold"] = _safe_float(state.get("alarm_roi_threshold"), 95.0)
+                state["alarm_delta_roi"] = _safe_float(state.get("alarm_delta_roi"), 6.0)
+                state["pc_pack_value"] = _safe_float(state.get("pc_pack_value"), 15.0)
+                d_rate = _safe_float(state.get("diamond_rate"), 0.80)
+                state["diamond_rate"] = d_rate if 0.1 <= d_rate <= 1.0 else 0.80
+                s_rate = _safe_float(state.get("sell_net_rate"), 0.90)
+                state["sell_net_rate"] = s_rate if 0.5 <= s_rate <= 1.0 else 0.90
+                raw_hist = state.get("alerted_history")
+                state["alerted_history"] = {
+                    str(k): _safe_float(v, 0.0)
+                    for k, v in (raw_hist.items() if isinstance(raw_hist, dict) else [])
+                }
+                state["known_pool_ids"] = [int(x) for x in (state.get("known_pool_ids") or [])]
+                safe_print(
+                    f"[State] Loaded {STATE_FILE}: muted={len(state['muted_pool_ids'])}, "
+                    f"roi_th={state['alarm_roi_threshold']}%, pools={len(state['known_pool_ids'])}"
+                )
+                return state
+        except Exception as e:
+            safe_print(f"[State] Load error, using defaults: {type(e).__name__}")
+    return copy.deepcopy(DEFAULT_STATE)
+
+
+# 初始化全局參數 (從持久化記憶讀取)
+_init_state = load_state()
+MUTED_POOL_IDS = set(int(x) for x in _init_state["muted_pool_ids"])
+ALARM_ROI_THRESHOLD = float(_init_state["alarm_roi_threshold"])
+ALARM_DELTA_ROI = float(_init_state["alarm_delta_roi"])
+PC_PACK_VALUE = float(_init_state["pc_pack_value"])
+DIAMOND_RATE = float(_init_state["diamond_rate"])
+SELL_NET_RATE = float(_init_state["sell_net_rate"])
+alerted_history = {int(k): float(v) for k, v in _init_state.get("alerted_history", {}).items()}
+known_pool_ids = set(int(x) for x in _init_state.get("known_pool_ids", []))
+
+# 使用執行緒隔離之 curl_cffi Session 偽裝真實 Chrome TLS 指紋
+_thread_local = threading.local()
+
+
+def get_session() -> cffi_requests.Session:
+    if not hasattr(_thread_local, "session"):
+        _thread_local.session = cffi_requests.Session(impersonate="chrome120")
+    return _thread_local.session
+
+
+market_cache = MarketPriceCache(MARKET_FILE)
+last_scan_error = ""
+latest_pools = []
+_pool_snapshot_cache = {}  # pid -> {"sig": tuple, "info": dict, "meta": dict, "ts": float}
+_api_backoff_until = 0.0
+
+
+def save_state(sync_git: bool = True):
+    """將當前記憶原子寫入 state.json，並在 GitHub Actions 環境中同步 commit & push 回 GitHub"""
+    state_data = {
+        "muted_pool_ids": sorted(list(MUTED_POOL_IDS)),
+        "alarm_roi_threshold": round(_safe_float(ALARM_ROI_THRESHOLD, 95.0), 2),
+        "alarm_delta_roi": round(_safe_float(ALARM_DELTA_ROI, 6.0), 2),
+        "pc_pack_value": round(_safe_float(PC_PACK_VALUE, 15.0), 2),
+        "diamond_rate": round(_safe_float(DIAMOND_RATE, 0.80), 3),
+        "sell_net_rate": round(_safe_float(SELL_NET_RATE, 0.90), 3),
+        "alerted_history": {
+            str(k): round(_safe_float(v, 0.0), 2)
+            for k, v in alerted_history.items()
+            if math.isfinite(float(v))
+        },
+        "known_pool_ids": sorted(list(known_pool_ids))
+    }
+    try:
+        tmp_path = f"{STATE_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state_data, f, indent=2, ensure_ascii=False, allow_nan=False)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception as e:
+        safe_print(f"[State] Local write failed: {type(e).__name__}")
+        return
+
+    if sync_git and os.getenv("GITHUB_ACTIONS") == "true":
+        try:
+            subprocess.run(["git", "add", STATE_FILE], timeout=15, check=True, capture_output=True)
+            status_res = subprocess.run(["git", "diff", "--staged", "--quiet"], timeout=10)
+            if status_res.returncode == 0:
+                return
+            commit_res = subprocess.run(
+                ["git", "commit", "-m", "chore: sync state [skip ci]"],
+                timeout=15,
+                capture_output=True,
+                text=True
+            )
+            if commit_res.returncode != 0 and "nothing to commit" in commit_res.stdout:
+                return
+            for attempt in range(3):
+                pull_res = subprocess.run(
+                    ["git", "pull", "--rebase", "--autostash", "origin", "main"],
+                    timeout=30,
+                    capture_output=True,
+                    text=True
+                )
+                if pull_res.returncode != 0:
+                    safe_print("[Git] pull --rebase failed")
+                    subprocess.run(["git", "rebase", "--abort"], timeout=10, capture_output=True)
+                    return
+                push_res = subprocess.run(
+                    ["git", "push", "origin", "main"],
+                    timeout=30,
+                    capture_output=True,
+                    text=True
+                )
+                if push_res.returncode == 0:
+                    safe_print(f"[Git] {STATE_FILE} synced")
+                    return
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+                else:
+                    safe_print("[Git] push failed")
+        except subprocess.TimeoutExpired:
+            safe_print("[Git] sync timeout")
+        except Exception as e:
+            safe_print(f"[Git] sync error: {type(e).__name__}")
+
+
+TG_PAIRED_TAGS = {
+    "b", "strong", "i", "em", "u", "ins",
+    "s", "strike", "del", "code", "pre", "a",
+    "blockquote", "tg-spoiler",
+}
+_TAG_RE = re.compile(r"<\s*(/?)\s*([a-zA-Z0-9-]+)(?:\s+[^>]*)?\s*(/?)>", re.S)
+_A_ELEM_RE = re.compile(r"<a\b[^>]*>.*?</a>", re.S | re.I)
+_ATOM_RE = re.compile(r"<[^>]+>|&[a-zA-Z0-9#]+;|.", re.S)
+
+
+def split_tg_html(text: str, limit: int = 3900) -> list[str]:
+    """安全切分 Telegram HTML 長訊息，避免截斷標籤或實體並自動跨段閉合/重開成對標籤"""
+    if len(text) <= limit:
+        return [text]
+
+    def update_stack(stack: list[tuple[str, str]], tok: str) -> None:
+        m = _TAG_RE.fullmatch(tok)
+        if not m or m.group(3) == "/":
+            return
+        is_close = m.group(1) == "/"
+        tag = m.group(2).lower()
+        if tag not in TG_PAIRED_TAGS:
+            return
+        if not is_close:
+            stack.append((tag, tok))
+        else:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx][0] == tag:
+                    del stack[idx]
+                    break
+
+    def apply_fragment(stack: list[tuple[str, str]], frag: str) -> list[tuple[str, str]]:
+        s = list(stack)
+        for m in re.finditer(r"<[^>]+>", frag):
+            update_stack(s, m.group(0))
+        return s
+
+    def close_str(stack: list[tuple[str, str]]) -> str:
+        return "".join(f"</{t}>" for t, _ in reversed(stack))
+
+    def reopen_str(stack: list[tuple[str, str]]) -> str:
+        return "".join(raw for _, raw in stack)
+
+    def tokenize_line(line: str) -> list[str]:
+        tokens: list[str] = []
+        pos = 0
+        for m in _A_ELEM_RE.finditer(line):
+            if m.start() > pos:
+                tokens.extend(_ATOM_RE.findall(line[pos:m.start()]))
+            a_elem = m.group(0)
+            if len(a_elem) <= limit - 64:
+                tokens.append(a_elem)
+            else:
+                tokens.extend(_ATOM_RE.findall(a_elem))
+            pos = m.end()
+        if pos < len(line):
+            tokens.extend(_ATOM_RE.findall(line[pos:]))
+        return tokens
+
+    chunks: list[str] = []
+    stack: list[tuple[str, str]] = []
+    cur = ""
+
+    def flush_chunk() -> None:
+        nonlocal cur
+        if cur and cur != reopen_str(stack):
+            chunks.append(cur + close_str(stack))
+        cur = reopen_str(stack)
+
+    def append_line(line: str, sep: str) -> None:
+        nonlocal cur, stack
+        cand_stack = apply_fragment(stack, line)
+        if len(cur) + len(sep) + len(line) + len(close_str(cand_stack)) <= limit:
+            cur += sep + line
+            stack = cand_stack
+            return
+
+        if cur and cur != reopen_str(stack):
+            flush_chunk()
+
+        cand_stack = apply_fragment(stack, line)
+        if len(cur) + len(line) + len(close_str(cand_stack)) <= limit:
+            cur += line
+            stack = cand_stack
+            return
+
+        raw_tokens = tokenize_line(line)
+        i = 0
+        while i < len(raw_tokens):
+            tok = raw_tokens[i]
+            tok_stack = apply_fragment(stack, tok)
+            if len(cur) + len(tok) + len(close_str(tok_stack)) <= limit:
+                cur += tok
+                stack = tok_stack
+                i += 1
+            elif tok.lower().startswith("<a") and tok.lower().endswith("</a>") and len(tok) > 10:
+                if cur != reopen_str(stack):
+                    flush_chunk()
+                    continue
+                raw_tokens[i:i + 1] = _ATOM_RE.findall(tok)
+            else:
+                if cur and cur != reopen_str(stack):
+                    flush_chunk()
+                else:
+                    cur += tok
+                    stack = tok_stack
+                    i += 1
+
+    for block in text.split("\n\n"):
+        b_sep = "\n\n" if (cur and cur != reopen_str(stack)) else ""
+        cand_stack = apply_fragment(stack, block)
+        if len(cur) + len(b_sep) + len(block) + len(close_str(cand_stack)) <= limit:
+            cur += b_sep + block
+            stack = cand_stack
+        else:
+            if cur and cur != reopen_str(stack):
+                flush_chunk()
+            cand_stack = apply_fragment(stack, block)
+            if len(cur) + len(block) + len(close_str(cand_stack)) <= limit:
+                cur += block
+                stack = cand_stack
+            else:
+                for l_idx, line in enumerate(block.split("\n")):
+                    l_sep = "\n" if (l_idx > 0 and cur and cur != reopen_str(stack)) else ""
+                    append_line(line, l_sep)
+
+    if cur and cur != reopen_str(stack):
+        chunks.append(cur + close_str(stack))
+    return chunks
+
+
+def send_tg(text: str, reply_to_message_id: int = None):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        safe_print("[Notify] Credentials not configured; skipping dispatch.")
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+
+    chunks = split_tg_html(text, 3900)
+
+    for chunk in chunks:
+        payload = {
+            "chat_id": TG_CHAT_ID,
+            "text": chunk,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        }
+        if reply_to_message_id:
+            payload["reply_to_message_id"] = reply_to_message_id
+            reply_to_message_id = None
+        try:
+            r = requests.post(url, json=payload, timeout=10)
+            if r.status_code != 200:
+                safe_print(f"[Notify] HTTP {r.status_code}")
+        except Exception as e:
+            safe_print(f"[Notify] Error: {type(e).__name__}")
+
+
+def setup_tg_commands():
+    """啟動時自動註冊指令選單"""
+    if not TG_BOT_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/setMyCommands"
+    commands = [
+        {"command": "real", "description": "全站純實卡回本率 Top 10 (一眼揪出真神池)"},
+        {"command": "buyout", "description": "尾盤掃尾包池試算 Top 10 (鎖定無風險價差)"},
+        {"command": "snipe", "description": "查看實卡撿漏指數 ΔROI Top 5"},
+        {"command": "top", "description": "全站帳面回本率 Top 10 (並列三軌指標)"},
+        {"command": "daily", "description": "查看每日任務與限抽福利池狀態"},
+        {"command": "status", "description": "查看監控設定、市價覆蓋率與運行狀態"},
+        {"command": "help", "description": "完整指令說明 (/pool, /buyout, /diamond, /net 等)"}
+    ]
+    try:
+        r = requests.post(url, json={"commands": commands}, timeout=10)
+        safe_print(f"[Init] Menu status: {r.status_code}")
+    except Exception as e:
+        safe_print(f"[Init] Menu error: {type(e).__name__}")
+
+
+def init_tg_offset() -> int:
+    """啟動時略過超過 30 分鐘前的陳舊訊息，但保留最近 30 分鐘內未回覆的指令"""
+    if not TG_BOT_TOKEN:
+        return 0
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/getUpdates"
+    try:
+        r = requests.get(url, params={"offset": -20, "timeout": 0}, timeout=5)
+        if r.status_code == 200:
+            res = r.json()
+            if res.get("ok"):
+                items = res.get("result", [])
+                if not items:
+                    return 0
+                cutoff = time.time() - 1800
+                for it in items:
+                    msg = it.get("message") or {}
+                    if int(msg.get("date") or 0) >= cutoff:
+                        return it["update_id"]
+                return items[-1]["update_id"] + 1
+    except Exception as e:
+        safe_print(f"[Init] Offset error: {type(e).__name__}")
+    return 0
+
+
+def get_tg_updates(offset: int = 0, timeout: int = 5) -> list:
+    """長輪詢監聽"""
+    if not TG_BOT_TOKEN:
+        return []
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/getUpdates"
+    params = {
+        "timeout": timeout,
+        "allowed_updates": json.dumps(["message"])
+    }
+    if offset:
+        params["offset"] = offset
+    try:
+        r = requests.get(url, params=params, timeout=timeout + 5)
+        if r.status_code == 200:
+            res = r.json()
+            if res.get("ok"):
+                return res.get("result", [])
+        elif r.status_code == 409:
+            safe_print("[Poll] HTTP 409 Conflict, waiting 3s...")
+            time.sleep(3)
+    except Exception as e:
+        safe_print(f"[Poll] {type(e).__name__}")
+    return []
+
+
+# ======================== 三軌價值核心引擎 ========================
+
+def resolve_card_values(card: dict) -> tuple:
+    """
+    針對單張卡片計算三軌價值：
+    回傳 (p_nom, p_real, p_hybrid, is_verified, source)
+    - p_nom: 平台帳面標價
+    - p_real: SNKRDUNK 真實港元市價（未驗價依策略暫維持原標價並標註 is_verified=False）
+    - p_hybrid: 混合套利價值 = max(p_real, p_nom * DIAMOND_RATE)
+    """
+    p_nom = _safe_float(card.get("card_price"), 0.0)
+    cname = clean_card_name(card.get("card_name") or "")
+    mp = market_cache.lookup(card)
+
+    raw_real = mp.get("market_hkd") if mp else None
+    parsed_real = _safe_float(raw_real, float("nan")) if raw_real is not None else float("nan")
+
+    if mp and mp.get("verified") and math.isfinite(parsed_real):
+        p_real = parsed_real
+        is_ver = True
+        src = mp.get("source") or "verified_mkt"
+    elif is_bulk_card(cname, p_nom):
+        p_real = p_nom
+        is_ver = True
+        src = "bulk"
+    elif is_voucher_card(cname):
+        p_real = 0.0
+        is_ver = True
+        src = "voucher"
+    else:
+        # 查無市價：維持原標價但標記為未驗價警示
+        p_real = p_nom
+        is_ver = False
+        src = (mp.get("source") if mp else "") or "unverified"
+
+    p_hybrid = max(p_real, p_nom * DIAMOND_RATE)
+    return p_nom, p_real, p_hybrid, is_ver, src
+
+
+def calc_pool_metrics(pool_id: int, info: dict, meta: dict) -> dict:
+    price = _safe_float(info.get("card_draw_price"), 0.0)
+    rem = int(_safe_float(info.get("total_remaining"), 0.0))
+    stats = info.get("tag_stats") or {}
+    data = info.get("data") or {}
+    raw_order = info.get("card_tag_order")
+    order = raw_order if (isinstance(raw_order, list) and len(raw_order) > 0) else list(stats.keys())
+
+    std_sum, init_sum = 0.0, 0.0
+    real_sum, init_real_sum = 0.0, 0.0
+    hyb_sum, init_hyb_sum = 0.0, 0.0
+    cash_net_sum, hyb_net_sum = 0.0, 0.0
+    unverified_nom_sum = 0.0
+    unverified_keys = set()
+
+    init_total, first_tag_rem = 0, None
+    min_unit = float("inf")
+    top_prizes = []
+
+    for tag in order:
+        st = stats.get(tag)
+        if not st:
+            continue
+        u, t = int(st.get("undrawn") or 0), int(st.get("total") or 0)
+        if first_tag_rem is None:
+            first_tag_rem = u
+        init_total += t
+
+        items = data.get(tag) or []
+        val_map = {id(c): resolve_card_values(c) for c in items}
+        in_stock = [c for c in items if int(c.get("card_stock") or 0) > 0]
+        stock_cnt = sum(int(c.get("card_stock") or 0) for c in in_stock)
+
+        tag_lower = tag.lower()
+        is_pc = "pc" in tag_lower
+        is_filler = any(k in tag_lower for k in ["5等", "五等", "6等", "六等", "7等", "七等", "pc", "白卡", "末賞"])
+        if not is_filler:
+            top_prizes.append(f"{tag}:{u}/{t}")
+
+        # 初始總價值（帳面 / 實卡 / 套利）
+        if items:
+            vals = [val_map[id(c)] for c in items]
+            all_nom = [v[0] for v in vals]
+            all_real = [v[1] for v in vals]
+            all_hyb = [v[2] for v in vals]
+            min_unit = min(min_unit, min(all_nom))
+            if len(items) == t:
+                v_init = sum(all_nom)
+                v_real_init = sum(all_real)
+                v_hyb_init = sum(all_hyb)
+            else:
+                scale = t / len(items)
+                v_init = sum(all_nom) * scale
+                v_real_init = sum(all_real) * scale
+                v_hyb_init = sum(all_hyb) * scale
+        else:
+            fb = PC_PACK_VALUE if is_pc else 0.0
+            v_init = t * fb
+            v_real_init = t * fb
+            v_hyb_init = t * fb
+            min_unit = min(min_unit, fb)
+        init_sum += v_init
+        init_real_sum += v_real_init
+        init_hyb_sum += v_hyb_init
+
+        # 當前剩餘價值（帳面 / 實卡 / 套利 / 掃尾實拿淨值 / 未驗價佔比）
+        if u == 0:
+            v_std = v_real = v_hyb = v_cash_net = v_hyb_net = v_unv = 0.0
+        elif items and stock_cnt == u:
+            v_std = v_real = v_hyb = v_cash_net = v_hyb_net = v_unv = 0.0
+            for c in in_stock:
+                stk = int(c.get("card_stock") or 0)
+                p_nom, p_real, p_hyb, is_ver, src = val_map[id(c)]
+                p_cash = 0.0 if src in ("bulk", "voucher") else (p_real * SELL_NET_RATE)
+                p_hnet = max(p_cash, p_nom * DIAMOND_RATE)
+                v_std += p_nom * stk
+                v_real += p_real * stk
+                v_hyb += p_hyb * stk
+                v_cash_net += p_cash * stk
+                v_hyb_net += p_hnet * stk
+                if not is_ver:
+                    v_unv += p_nom * stk
+                    unverified_keys.add(make_card_key(c.get("card_name") or "", c.get("deal_condition") or ""))
+        elif in_stock and stock_cnt > 0:
+            vals_s = [val_map[id(c)] for c in in_stock]
+            stocks = [int(c.get("card_stock") or 0) for c in in_stock]
+            v_std = u * (sum(v[0] * s for v, s in zip(vals_s, stocks)) / stock_cnt)
+            v_real = u * (sum(v[1] * s for v, s in zip(vals_s, stocks)) / stock_cnt)
+            v_hyb = u * (sum(v[2] * s for v, s in zip(vals_s, stocks)) / stock_cnt)
+            v_cash_net = u * (
+                sum((0.0 if v[4] in ("bulk", "voucher") else v[1] * SELL_NET_RATE) * s for v, s in zip(vals_s, stocks))
+                / stock_cnt
+            )
+            v_hyb_net = u * (
+                sum(max(0.0 if v[4] in ("bulk", "voucher") else v[1] * SELL_NET_RATE, v[0] * DIAMOND_RATE) * s for v, s in zip(vals_s, stocks))
+                / stock_cnt
+            )
+            v_unv = u * (sum(v[0] * s for v, s in zip(vals_s, stocks) if not v[3]) / stock_cnt)
+            for c, v in zip(in_stock, vals_s):
+                if not v[3]:
+                    unverified_keys.add(make_card_key(c.get("card_name") or "", c.get("deal_condition") or ""))
+        else:
+            fb = PC_PACK_VALUE if is_pc else 0.0
+            v_std = v_real = v_hyb = u * fb
+            v_cash_net = u * (fb * SELL_NET_RATE if is_pc else 0.0)
+            v_hyb_net = u * (fb * max(SELL_NET_RATE, DIAMOND_RATE) if is_pc else 0.0)
+            v_unv = 0.0
+
+        std_sum += v_std
+        real_sum += v_real
+        hyb_sum += v_hyb
+        cash_net_sum += v_cash_net
+        hyb_net_sum += v_hyb_net
+        unverified_nom_sum += v_unv
+
+    # 1. 帳面指標
+    init_ev = (init_sum / init_total) if init_total > 0 else 0.0
+    init_roi = (init_ev / price * 100) if price > 0 else 0.0
+    ev_std = (std_sum / rem) if rem > 0 else init_ev
+    roi_std = (ev_std / price * 100) if (rem > 0 and price > 0) else init_roi
+    delta_roi = (roi_std - init_roi) if rem > 0 else 0.0
+
+    # 2. 純實卡指標
+    init_real_ev = (init_real_sum / init_total) if init_total > 0 else 0.0
+    init_real_roi = (init_real_ev / price * 100) if price > 0 else 0.0
+    real_ev = (real_sum / rem) if rem > 0 else init_real_ev
+    real_roi = (real_ev / price * 100) if (rem > 0 and price > 0) else init_real_roi
+    real_delta_roi = (real_roi - init_real_roi) if rem > 0 else 0.0
+    inflation_ratio = (ev_std / real_ev) if real_ev > 0 else 0.0
+
+    # 3. 混合套利指標 (實價提貨 / 灌水退鑽)
+    init_hyb_ev = (init_hyb_sum / init_total) if init_total > 0 else 0.0
+    init_hyb_roi = (init_hyb_ev / price * 100) if price > 0 else 0.0
+    hyb_ev = (hyb_sum / rem) if rem > 0 else init_hyb_ev
+    hyb_roi = (hyb_ev / price * 100) if (rem > 0 and price > 0) else init_hyb_roi
+    hyb_delta_roi = (hyb_roi - init_hyb_roi) if rem > 0 else 0.0
+
+    # 4. 尾盤掃尾包池淨利試算 (白卡/代金券現金計 $0，實卡乘 SELL_NET_RATE 扣除變現摩擦)
+    buyout_cost = rem * price
+    buyout_real_net = cash_net_sum
+    buyout_real_profit = buyout_real_net - buyout_cost
+    buyout_real_roi = (buyout_real_net / buyout_cost * 100) if buyout_cost > 0 else 0.0
+    buyout_hyb_net = hyb_net_sum
+    buyout_hyb_profit = buyout_hyb_net - buyout_cost
+    buyout_hyb_roi = (buyout_hyb_net / buyout_cost * 100) if buyout_cost > 0 else 0.0
+
+    # 5. 未驗價警示
+    unverified_cnt = len(unverified_keys)
+    unverified_pct = (unverified_nom_sum / std_sum * 100) if (rem > 0 and std_sum > 0) else 0.0
+
+    lim_tags = []
+    if int(info.get("daily_draw_limit") or 0) > 0:
+        lim_tags.append(f"日限{info['daily_draw_limit']}抽")
+    if int(info.get("draw_limit_per_user") or 0) > 0:
+        lim_tags.append(f"人限{info['draw_limit_per_user']}抽")
+
+    updated_at = info.get("updated_at") or meta.get("updated_at") or ""
+
+    return {
+        "id": pool_id,
+        "name": info.get("card_sort_name", f"Pool #{pool_id}"),
+        "price": price,
+        "rem": rem,
+        "total": init_total,
+        "ev": ev_std,
+        "roi": roi_std,
+        "init_roi": init_roi,
+        "delta_roi": delta_roi,
+        "real_ev": real_ev,
+        "real_roi": real_roi,
+        "init_real_roi": init_real_roi,
+        "real_delta_roi": real_delta_roi,
+        "inflation_ratio": inflation_ratio,
+        "hybrid_ev": hyb_ev,
+        "hybrid_roi": hyb_roi,
+        "init_hybrid_roi": init_hyb_roi,
+        "hybrid_delta_roi": hyb_delta_roi,
+        "buyout_cost": buyout_cost,
+        "buyout_real_net": buyout_real_net,
+        "buyout_real_profit": buyout_real_profit,
+        "buyout_real_roi": buyout_real_roi,
+        "buyout_hyb_net": buyout_hyb_net,
+        "buyout_hyb_profit": buyout_hyb_profit,
+        "buyout_hyb_roi": buyout_hyb_roi,
+        "unverified_cnt": unverified_cnt,
+        "unverified_pct": unverified_pct,
+        "min_unit": 0.0 if min_unit == float("inf") else min_unit,
+        "first_tag_rem": 0 if first_tag_rem is None else first_tag_rem,
+        "limit_str": "/".join(lim_tags),
+        "top_str": " | ".join(top_prizes),
+        "updated_at": updated_at
+    }
+
+
+def format_unverified_badge(p: dict) -> str:
+    if p.get("unverified_cnt", 0) > 0:
+        return f" | ⚠️未驗價:{p['unverified_cnt']}款({p['unverified_pct']:.0f}%)"
+    return ""
+
+
+def format_inflation_tag(ratio: float) -> str:
+    if ratio <= 0:
+        return ""
+    if ratio >= 1.35:
+        return f"灌水 <b>{ratio:.2f}x</b> 🔴"
+    if ratio >= 1.15:
+        return f"溢價 {ratio:.2f}x 🟡"
+    return f"實價 {ratio:.2f}x 🟢"
+
+
+def _extract_pool_sig(p_meta: dict) -> tuple[bool, int, tuple]:
+    rem_raw = p_meta.get("undrawn_count")
+    if rem_raw is None:
+        rem_raw = p_meta.get("total_remaining")
+    if rem_raw is None:
+        rem_raw = p_meta.get("card_inventory")
+    up_str = str(p_meta.get("updated_at") or "").strip()
+    drawn_str = str(p_meta.get("total_drawn") if p_meta.get("total_drawn") is not None else "")
+    sig_valid = (rem_raw is not None) and bool(up_str)
+    rem_int = int(_safe_float(rem_raw, -1.0)) if rem_raw is not None else -1
+    return sig_valid, rem_int, (str(rem_raw), up_str, drawn_str)
+
+
+def recalc_cached_pools() -> None:
+    """當市價快取或 /pc、/diamond 參數更新時，直接利用記憶體明細快照即時重算 latest_pools"""
+    global latest_pools
+    if not _pool_snapshot_cache:
+        return
+    recomputed = []
+    for pid_int, entry in list(_pool_snapshot_cache.items()):
+        try:
+            recomputed.append(calc_pool_metrics(pid_int, entry["info"], entry["meta"]))
+        except Exception:
+            pass
+    if recomputed:
+        recomputed.sort(key=lambda x: x["roi"], reverse=True)
+        latest_pools = recomputed
+
+
+def fetch_single_pool(p_meta: dict, abort_event: threading.Event = None):
+    global _api_backoff_until
+    if abort_event and abort_event.is_set():
+        return None
+    pid = p_meta.get("card_sort_id")
+    try:
+        pid_int = int(pid)
+        r = get_session().post(
+            EP["api_detail"],
+            headers=API_HEADERS,
+            json={"page": "1", "limit": "9999", "card_sort_id": str(pid_int)},
+            timeout=15
+        )
+        time.sleep(0.15)
+        if r.headers.get("x-maintenance-enabled") == "1" or r.status_code in (429, 503):
+            _api_backoff_until = max(_api_backoff_until, time.time() + 60)
+            if abort_event:
+                abort_event.set()
+            safe_print(f"[Backoff] Pool #{pid} HTTP {r.status_code}, pausing 60s")
+            return None
+        if r.status_code != 200:
+            safe_print(f"[Fetch] Pool #{pid} HTTP {r.status_code}")
+            return None
+        res_json = r.json()
+        if res_json and isinstance(res_json.get("results"), dict):
+            info = res_json["results"]
+            _, _, sig = _extract_pool_sig(p_meta)
+            return pid_int, sig, info, p_meta
+    except Exception as e:
+        safe_print(f"[Fetch] Pool #{pid} {type(e).__name__}")
+    return None
+
+
+def scan_all_pools() -> list:
+    global last_scan_error, _api_backoff_until
+    last_scan_error = ""
+    now_ts = time.time()
+    if now_ts < _api_backoff_until:
+        wait_rem = int(_api_backoff_until - now_ts)
+        last_scan_error = f"API 維護/限速退避中（尚餘 {wait_rem}s）"
+        safe_print(f"[Scan] Backoff active ({wait_rem}s remaining)")
+        return []
+
+    status_code = None
+    try:
+        r = get_session().post(
+            EP["api_list"],
+            headers=API_HEADERS,
+            json={"page": "1", "limit": "100", "brand": ""},
+            timeout=15
+        )
+        status_code = r.status_code
+        if r.headers.get("x-maintenance-enabled") == "1" or r.status_code in (429, 503):
+            _api_backoff_until = max(_api_backoff_until, time.time() + 60)
+            err = f"伺服器維護或限速中 [HTTP {r.status_code}, x-maintenance-enabled={r.headers.get('x-maintenance-enabled')}]"
+            safe_print(f"[Scan] Maintenance/rate-limit HTTP {r.status_code}")
+            last_scan_error = err
+            return []
+        if r.status_code != 200:
+            err = f"HTTP 狀態碼異常 [{r.status_code}]"
+            safe_print(f"[Scan] HTTP {r.status_code}")
+            last_scan_error = err
+            return []
+
+        res_json = r.json()
+        results_data = res_json.get("results")
+        if isinstance(results_data, dict):
+            pools_meta = results_data.get("data", [])
+        elif isinstance(results_data, list):
+            pools_meta = results_data
+        else:
+            pools_meta = []
+
+        if not pools_meta:
+            err = f"API 未回傳任何卡池資料 (msg: {res_json.get('msg', '無')})"
+            safe_print("[Scan] Empty list response")
+            last_scan_error = err
+            return []
+
+    except Exception as e:
+        status_info = f" [HTTP {status_code}]" if status_code is not None else ""
+        err = redact_log(f"請求/解析異常{status_info}: {type(e).__name__}")
+        safe_print(f"[Scan] Error{status_info}: {type(e).__name__}")
+        last_scan_error = err
+        return []
+
+    results = []
+    to_fetch = []
+    seen_pids = set()
+
+    for p in pools_meta:
+        try:
+            pid_int = int(p.get("card_sort_id"))
+        except (TypeError, ValueError):
+            continue
+        seen_pids.add(pid_int)
+        sig_valid, rem_int, sig = _extract_pool_sig(p)
+        cached = _pool_snapshot_cache.get(pid_int)
+        if cached and sig_valid and cached["sig"] == sig and (now_ts - cached["ts"] < 900 or rem_int == 0):
+            cached["meta"] = p
+            results.append(calc_pool_metrics(pid_int, cached["info"], p))
+        else:
+            to_fetch.append(p)
+
+    # 清除已下架卡池之舊快照
+    for old_pid in list(_pool_snapshot_cache.keys()):
+        if old_pid not in seen_pids:
+            _pool_snapshot_cache.pop(old_pid, None)
+
+    if to_fetch:
+        abort_event = threading.Event()
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [executor.submit(fetch_single_pool, p, abort_event) for p in to_fetch]
+            for f in as_completed(futures):
+                try:
+                    fetched = f.result()
+                    if fetched:
+                        pid_int, sig, info, p_meta = fetched
+                        _pool_snapshot_cache[pid_int] = {
+                            "sig": sig,
+                            "info": info,
+                            "meta": p_meta,
+                            "ts": time.time(),
+                        }
+                        results.append(calc_pool_metrics(pid_int, info, p_meta))
+                except Exception as e:
+                    safe_print(f"[Parse] {type(e).__name__}")
+
+    results.sort(key=lambda x: x["roi"], reverse=True)
+    return results
+
+
+# ======================== 指令處理函式 ========================
+
+def format_buyout_line(p: dict) -> str:
+    cost = p["buyout_cost"]
+    r_net = p["buyout_real_net"]
+    r_prof = p["buyout_real_profit"]
+    h_prof = p["buyout_hyb_profit"]
+    badge = ""
+    if p["rem"] > 0 and r_prof > 0 and p["unverified_pct"] <= 15.0:
+        badge = " 🟢<b>鎖利可包!</b>"
+    elif p["rem"] > 0 and h_prof > 0 and p["unverified_pct"] <= 15.0:
+        badge = " 🟡套利可包"
+    return (
+        f"   🧹 掃尾全包: 成本 <b>${cost:,.0f}</b> → 實拿({SELL_NET_RATE*100:.0f}%) <b>${r_net:,.0f}</b> "
+        f"(<b>{r_prof:+,.0f}</b>{badge} | 雙軌 <b>{h_prof:+,.0f}</b>)"
+    )
+
+
+def format_pool_summary_block(idx: int, p: dict, sort_mode: str = "nominal") -> str:
+    lim = f" [{esc(p['limit_str'])}]" if p["limit_str"] else ""
+    unv = format_unverified_badge(p)
+    inf_tag = format_inflation_tag(p["inflation_ratio"])
+    header = f"{idx}. <a href='{pool_url(p['id'])}'><b>#{p['id']} {esc(p['name'])}</b></a>{lim}"
+    line_base = f"   💰 單抽: <b>{p['price']:.0f}</b> | 📦 剩: <b>{p['rem']}/{p['total']}</b>{unv}"
+    line_nom = f"   📊 帳面: <b>{p['roi']:.1f}%</b> (EV {p['ev']:.1f}, Δ{p['delta_roi']:+.1f}%)"
+    line_real = f"   💎 實卡: <b>{p['real_roi']:.1f}%</b> (EV {p['real_ev']:.1f}, Δ{p['real_delta_roi']:+.1f}%) | {inf_tag}"
+    line_hyb = f"   ♻️ 套利: <b>{p['hybrid_roi']:.1f}%</b> (EV {p['hybrid_ev']:.1f}, 退鑽{DIAMOND_RATE:.2f})"
+    line_buyout = format_buyout_line(p)
+    line_top = f"   🎁 前排: {esc(p['top_str'])}"
+    if sort_mode == "real":
+        return "\n".join([header, line_base, line_real, line_hyb, line_buyout, line_nom, line_top])
+    if sort_mode == "buyout":
+        return "\n".join([header, line_base, line_buyout, line_real, line_hyb, line_top])
+    return "\n".join([header, line_base, line_nom, line_real, line_hyb, line_buyout, line_top])
+
+
+def handle_top() -> str:
+    global latest_pools
+    if not latest_pools:
+        return "⚠️ 目前尚無快取資料，正在背景掃描中，請稍候重試。"
+    active = [p for p in latest_pools if p["rem"] > 0 and p["first_tag_rem"] > 0 and p["id"] not in MUTED_POOL_IDS]
+    if not active:
+        return "ℹ️ 目前全站暫無「有貨且頭獎尚在」的卡池。"
+    top10 = active[:10]
+    lines = ["🏆 <b>全站帳面回本率 Top 10 (附實卡/套利/掃尾試算)：</b>"]
+    for idx, p in enumerate(top10, 1):
+        lines.append(format_pool_summary_block(idx, p, sort_mode="nominal"))
+    return "\n\n".join(lines)
+
+
+def handle_real() -> str:
+    global latest_pools
+    if not latest_pools:
+        return "⚠️ 目前尚無快取資料，正在背景掃描中，請稍候重試。"
+    active = [p for p in latest_pools if p["rem"] > 0 and p["first_tag_rem"] > 0 and p["id"] not in MUTED_POOL_IDS]
+    if not active:
+        return "ℹ️ 目前全站暫無「有貨且頭獎尚在」的卡池。"
+    real_top10 = sorted(active, key=lambda x: x["real_roi"], reverse=True)[:10]
+    lines = ["💎 <b>全站純實卡回本率 Top 10 (剔除灌水真實排名)：</b>"]
+    for idx, p in enumerate(real_top10, 1):
+        lines.append(format_pool_summary_block(idx, p, sort_mode="real"))
+    return "\n\n".join(lines)
+
+
+def handle_buyout() -> str:
+    global latest_pools
+    if not latest_pools:
+        return "⚠️ 目前尚無快取資料，正在背景掃描中，請稍候重試。"
+    active = [p for p in latest_pools if p["rem"] > 0 and p["first_tag_rem"] > 0 and p["id"] not in MUTED_POOL_IDS]
+    if not active:
+        return "ℹ️ 目前全站暫無「有貨且頭獎尚在」的卡池。"
+    buyout_top10 = sorted(
+        active,
+        key=lambda x: (x["buyout_real_profit"] > 0, x["buyout_real_roi"], x["buyout_hyb_roi"]),
+        reverse=True,
+    )[:10]
+    lines = [f"🧹 <b>尾盤掃尾包池試算 Top 10 (按實卡 {SELL_NET_RATE*100:.0f}% 變現淨率扣除白卡)：</b>"]
+    for idx, p in enumerate(buyout_top10, 1):
+        lines.append(format_pool_summary_block(idx, p, sort_mode="buyout"))
+    return "\n\n".join(lines)
+
+
+def handle_snipe() -> str:
+    global latest_pools
+    if not latest_pools:
+        return "⚠️ 目前尚無快取資料，正在背景掃描中，請稍候重試。"
+    active = [p for p in latest_pools if p["rem"] > 0 and p["first_tag_rem"] > 0 and p["id"] not in MUTED_POOL_IDS]
+    if not active:
+        return "ℹ️ 目前全站暫無「有貨且頭獎尚在」的卡池。"
+    snipe_pools = sorted(active, key=lambda x: x["real_delta_roi"], reverse=True)[:5]
+    lines = ["🎯 <b>實卡撿漏指數 ΔROI Top 5 (剔除灌水之真大獎沉底)：</b>"]
+    for idx, p in enumerate(snipe_pools, 1):
+        lim = f" [{esc(p['limit_str'])}]" if p["limit_str"] else ""
+        unv = format_unverified_badge(p)
+        inf_tag = format_inflation_tag(p["inflation_ratio"])
+        lines.append(
+            f"{idx}. <a href='{pool_url(p['id'])}'><b>#{p['id']} {esc(p['name'])}</b></a>{lim}\n"
+            f"   🎯 實卡 ΔROI: <b>{p['real_delta_roi']:+.1f}%</b> (實卡 {p['real_roi']:.1f}% / 初 {p['init_real_roi']:.1f}%)\n"
+            f"   ♻️ 套利: <b>{p['hybrid_roi']:.1f}%</b> (Δ{p['hybrid_delta_roi']:+.1f}%) | 📊 帳面: <b>{p['roi']:.1f}%</b> ({inf_tag})\n"
+            f"   💰 單抽: <b>{p['price']:.0f}</b> | 📦 剩: <b>{p['rem']}/{p['total']}</b>{unv}\n"
+            f"{format_buyout_line(p)}\n"
+            f"   🎁 前排: {esc(p['top_str'])}"
+        )
+    return "\n\n".join(lines)
+
+
+def handle_daily() -> str:
+    global latest_pools
+    if not latest_pools:
+        return "⚠️ 目前尚無快取資料，正在背景掃描中，請稍候重試。"
+    keywords = ["每日", "必賺", "新人", "福利"]
+    daily_pools = [
+        p for p in latest_pools
+        if bool(p.get("limit_str")) or any(k in p.get("name", "") for k in keywords)
+    ]
+    if not daily_pools:
+        return "ℹ️ 目前全站未發現每日任務或福利限抽卡池。"
+
+    lines = ["🎁 <b>每日任務 / 福利限抽卡池狀態：</b>"]
+    for p in daily_pools:
+        stock_status = f"剩餘: <b>{p['rem']} / {p['total']}</b> 張" if p["rem"] > 0 else "<b>已售罄 (0 庫存)</b>"
+        lim = f" [{esc(p['limit_str'])}]" if p["limit_str"] else ""
+        up_time = p.get("updated_at") or "無"
+        unv = format_unverified_badge(p)
+        lines.append(
+            f"• <a href='{pool_url(p['id'])}'><b>#{p['id']} {esc(p['name'])}</b></a>{lim}\n"
+            f"   📦 狀態: {stock_status} | 💰 單抽: <b>{p['price']:.0f}</b> | 🛡️ 保底: <b>{p['min_unit']:.1f}</b>\n"
+            f"   📊 初始ROI: 帳面 <b>{p['init_roi']:.1f}%</b> / 實卡 <b>{p['init_real_roi']:.1f}%</b> / 套利 <b>{p['init_hybrid_roi']:.1f}%</b>{unv}\n"
+            f"   🕒 最後異動: <code>{esc(up_time)}</code>"
+        )
+    return "\n\n".join(lines)
+
+
+def get_pool_detail(pid: int) -> str:
+    """即時抓取單池完整明細，並列帳面與真實市價"""
+    global _api_backoff_until
+    try:
+        r = get_session().post(
+            EP["api_detail"],
+            headers=API_HEADERS,
+            json={"page": "1", "limit": "9999", "card_sort_id": str(pid)},
+            timeout=15
+        )
+        if r.headers.get("x-maintenance-enabled") == "1" or r.status_code in (429, 503):
+            _api_backoff_until = max(_api_backoff_until, time.time() + 60)
+            return f"⚠️ 伺服器目前維護或觸發限流保護 (HTTP {r.status_code})，請稍候再試。"
+        if r.status_code != 200:
+            return f"❌ 查詢卡池 #{pid} 失敗 (HTTP {r.status_code})"
+        res_json = r.json()
+        info = res_json.get("results")
+        if not info or not isinstance(info, dict):
+            return f"❌ 找不到卡池 #{pid}，請確認卡池編號是否正確。"
+
+        name = info.get("card_sort_name", f"Pool #{pid}")
+        price = _safe_float(info.get("card_draw_price"), 0.0)
+        rem = int(_safe_float(info.get("total_remaining"), 0.0))
+        stats = info.get("tag_stats") or {}
+        data = info.get("data") or {}
+        raw_order = info.get("card_tag_order")
+        order = raw_order if (isinstance(raw_order, list) and len(raw_order) > 0) else list(stats.keys())
+
+        m = calc_pool_metrics(pid, info, {})
+        inf_tag = format_inflation_tag(m["inflation_ratio"])
+        unv_line = (
+            f"⚠️ <b>未驗價警示：</b> 含 {m['unverified_cnt']} 款未驗價卡（佔剩餘帳面價值 {m['unverified_pct']:.1f}%，暫按原標價計算）"
+            if m["unverified_cnt"] > 0 else "✅ <b>驗價完整度：</b> 100% 在庫卡片均已驗價"
+        )
+
+        lines = [
+            f"🔍 <b>卡池詳情：#{pid} {esc(name)}</b>",
+            f"💰 單抽: <b>{price:.0f}</b> | 📦 總剩餘: <b>{rem} / {m['total']}</b> 張 | 🛡️ 保底: <b>{m['min_unit']:.1f}</b>",
+            f"📊 <b>帳面</b>: ROI <b>{m['roi']:.1f}%</b> (Δ{m['delta_roi']:+.1f}%) | EV <b>{m['ev']:.1f}</b>",
+            f"💎 <b>實卡</b>: ROI <b>{m['real_roi']:.1f}%</b> (Δ{m['real_delta_roi']:+.1f}%) | EV <b>{m['real_ev']:.1f}</b> | {inf_tag}",
+            f"♻️ <b>套利</b>: ROI <b>{m['hybrid_roi']:.1f}%</b> (Δ{m['hybrid_delta_roi']:+.1f}%) | EV <b>{m['hybrid_ev']:.1f}</b> (退鑽{DIAMOND_RATE:.2f})",
+            format_buyout_line(m).strip(),
+            unv_line,
+            "",
+            "<b>📋 各賞別即時明細 (帳面 vs SNKRDUNK實價)：</b>"
+        ]
+
+        for tag in order:
+            st = stats.get(tag)
+            if not st:
+                continue
+            u, t = int(st.get("undrawn") or 0), int(st.get("total") or 0)
+            prob = (u / rem * 100) if rem > 0 else 0.0
+
+            items = data.get(tag) or []
+            val_map = {id(c): resolve_card_values(c) for c in items}
+            in_stock = [c for c in items if int(c.get("card_stock") or 0) > 0]
+            if in_stock:
+                total_nom = sum(val_map[id(c)][0] * int(c.get("card_stock") or 0) for c in in_stock)
+                total_real = sum(val_map[id(c)][1] * int(c.get("card_stock") or 0) for c in in_stock)
+                total_cnt = sum(int(c.get("card_stock") or 0) for c in in_stock)
+                avg_nom = total_nom / total_cnt if total_cnt > 0 else 0.0
+                avg_real = total_real / total_cnt if total_cnt > 0 else 0.0
+            elif items:
+                vals = [val_map[id(c)] for c in items]
+                avg_nom = sum(v[0] for v in vals) / len(vals)
+                avg_real = sum(v[1] for v in vals) / len(vals)
+            else:
+                avg_nom = avg_real = PC_PACK_VALUE if "pc" in tag.lower() else 0.0
+
+            tag_line = f"• <b>{esc(tag)}</b>: 剩 <b>{u}/{t}</b> ({prob:.2f}%) | 帳均<b>${avg_nom:.0f}</b> / 實均<b>${avg_real:.0f}</b>"
+            lines.append(tag_line)
+
+            tag_lower = tag.lower()
+            is_filler = any(k in tag_lower for k in ["5等", "五等", "6等", "六等", "7等", "七等", "pc", "白卡", "末賞"])
+            if not is_filler and in_stock:
+                for c in sorted(in_stock, key=lambda x: _safe_float(x.get("card_price"), 0.0), reverse=True)[:4]:
+                    c_name = clean_card_name(c.get("card_name") or "卡片")
+                    c_stk = int(c.get("card_stock") or 0)
+                    p_nom, p_real, _p_hyb, is_ver, _src = val_map[id(c)]
+                    if is_ver:
+                        ratio = (p_nom / p_real) if p_real > 0 else 0.0
+                        action = "📦提貨" if p_real >= p_nom * DIAMOND_RATE else "💎退鑽"
+                        ratio_str = f" {ratio:.2f}x" if ratio > 0 else ""
+                        price_info = f"帳${p_nom:.0f}→實<b>${p_real:.0f}</b>{ratio_str} {action}"
+                    else:
+                        price_info = f"帳${p_nom:.0f} ⚠️未驗價"
+                    lines.append(f"  └ <code>{esc(c_name[:38])}</code> ({price_info} x{c_stk})")
+                if len(in_stock) > 4:
+                    lines.append(f"  └ ... 其餘 {len(in_stock) - 4} 款")
+
+        lines.append(f"\n👉 <a href='{pool_url(pid)}'>點擊打開網頁抽卡</a>")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"❌ 獲取卡池 #{pid} 明細時發生例外：{esc(redact_log(e))}"
+
+
+def handle_mute(arg: str) -> str:
+    arg_s = arg.strip()
+    if not (arg_s.isascii() and arg_s.isdigit()):
+        return "⚠️ 請輸入正確的卡池 ID，例如：<code>/mute 40</code>"
+    pid = int(arg_s)
+    MUTED_POOL_IDS.add(pid)
+    save_state(sync_git=True)
+    muted_list = sorted(list(MUTED_POOL_IDS))
+    return f"🔇 已將卡池 <b>#{pid}</b> 加入靜音名單。\n目前靜音卡池：<code>{muted_list}</code>\n<i>(已同步至 GitHub 永久記憶)</i>"
+
+
+def handle_unmute(arg: str) -> str:
+    arg_s = arg.strip()
+    if not (arg_s.isascii() and arg_s.isdigit()):
+        return "⚠️ 請輸入正確的卡池 ID，例如：<code>/unmute 40</code>"
+    pid = int(arg_s)
+    MUTED_POOL_IDS.discard(pid)
+    save_state(sync_git=True)
+    muted_list = sorted(list(MUTED_POOL_IDS))
+    return f"🔊 已將卡池 <b>#{pid}</b> 移出靜音名單。\n目前靜音卡池：<code>{muted_list}</code>\n<i>(已同步至 GitHub 永久記憶)</i>"
+
+
+def handle_roi(arg: str) -> str:
+    global ALARM_ROI_THRESHOLD
+    try:
+        val = float(arg)
+        if not math.isfinite(val) or val < 0:
+            return "⚠️ 請輸入有效的非負數字，例如：<code>/roi 95</code>"
+        ALARM_ROI_THRESHOLD = val
+        save_state(sync_git=True)
+        return f"⚙️ 已將警報回本率門檻修改為：<b>{ALARM_ROI_THRESHOLD:.1f}%</b>\n<i>(已同步至 GitHub 永久記憶)</i>"
+    except Exception:
+        return "⚠️ 請輸入有效的非負數字，例如：<code>/roi 95</code>"
+
+
+def handle_delta(arg: str) -> str:
+    global ALARM_DELTA_ROI
+    try:
+        val = float(arg)
+        if not math.isfinite(val) or val < 0:
+            return "⚠️ 請輸入有效的非負數字，例如：<code>/delta 6.0</code>"
+        ALARM_DELTA_ROI = val
+        save_state(sync_git=True)
+        return f"⚡ 已將警報撿漏指數 (ΔROI) 門檻修改為：<b>+{ALARM_DELTA_ROI:.1f}%</b>\n<i>(已同步至 GitHub 永久記憶)</i>"
+    except Exception:
+        return "⚠️ 請輸入有效的非負數字，例如：<code>/delta 6.0</code>"
+
+
+def handle_pc(arg: str) -> str:
+    global PC_PACK_VALUE
+    try:
+        val = float(arg)
+        if not math.isfinite(val) or val < 0:
+            return "⚠️ 請輸入有效的非負數字，例如：<code>/pc 15.0</code>"
+        PC_PACK_VALUE = val
+        recalc_cached_pools()
+        save_state(sync_git=True)
+        return f"📦 已將 PC 散包預設估值修改為：<b>${PC_PACK_VALUE:.1f}</b>\n<i>(已同步至 GitHub 永久記憶)</i>"
+    except Exception:
+        return "⚠️ 請輸入有效的非負數字，例如：<code>/pc 15.0</code>"
+
+
+def handle_diamond(arg: str) -> str:
+    global DIAMOND_RATE
+    try:
+        val = float(arg)
+        if not math.isfinite(val) or not (0.1 <= val <= 1.0):
+            return "⚠️ 退鑽折算率請介於 0.10 至 1.00 之間，例如：<code>/diamond 0.80</code>"
+        DIAMOND_RATE = val
+        recalc_cached_pools()
+        save_state(sync_git=True)
+        return f"♻️ 已將退鑽變現折算率修改為：<b>{DIAMOND_RATE:.2f}</b>（快取排行與詳情查詢已立即生效）\n<i>(已同步至 GitHub 永久記憶)</i>"
+    except Exception:
+        return "⚠️ 請輸入有效的數值，例如：<code>/diamond 0.80</code>"
+
+
+def handle_net(arg: str) -> str:
+    global SELL_NET_RATE
+    try:
+        val = float(arg)
+        if not math.isfinite(val) or not (0.5 <= val <= 1.0):
+            return "⚠️ 實卡變現淨得率請介於 0.50 至 1.00 之間（例如扣除 10% 手續費填 <code>/net 0.90</code>）"
+        SELL_NET_RATE = val
+        recalc_cached_pools()
+        save_state(sync_git=True)
+        return f"🧹 已將掃尾包池之實卡變現淨得率修改為：<b>{SELL_NET_RATE:.2f}</b>（扣除 {(1 - SELL_NET_RATE) * 100:.0f}% 摩擦成本）\n<i>(已同步至 GitHub 永久記憶)</i>"
+    except Exception:
+        return "⚠️ 請輸入有效的數值，例如：<code>/net 0.90</code>"
+
+
+def handle_refresh() -> str:
+    ok = market_cache.reload_from_remote()
+    if ok:
+        recalc_cached_pools()
+    st = market_cache.data.get("stats") or {}
+    up = market_cache.data.get("updated_at") or "未知"
+    status_str = "✅ 已從 GitHub 熱更新最新市價表" if ok else "⚠️ 遠端抓取失敗，維持本地快取"
+    return (
+        f"{status_str}\n"
+        f"💎 已驗價：<b>{st.get('verified', 0)} / {st.get('total', 0)}</b> 款（未驗價 {st.get('unverified', 0)} 款）\n"
+        f"🕒 快取更新時間：<code>{esc(up)}</code>"
+    )
+
+
+def handle_status(start_ts: float, end_ts: float) -> str:
+    remaining_sec = max(0, int(end_ts - time.time()))
+    rem_min = remaining_sec // 60
+    rem_sec = remaining_sec % 60
+    muted_str = ", ".join(f"#{x}" for x in sorted(MUTED_POOL_IDS)) if MUTED_POOL_IDS else "無"
+    pools_cnt = len(latest_pools)
+    active_cnt = len([p for p in latest_pools if p["rem"] > 0 and p["first_tag_rem"] > 0])
+    alerted_cnt = len(alerted_history)
+
+    m_stats = market_cache.data.get("stats") or {}
+    m_ver = m_stats.get("verified", 0)
+    m_tot = m_stats.get("total", 0)
+    m_upd = market_cache.data.get("updated_at") or "尚未建立"
+
+    return (
+        f"📊 <b>雲端監控運行狀態與記憶設定：</b>\n\n"
+        f"⏱️ <b>本輪剩餘時間：</b> {rem_min} 分 {rem_sec} 秒\n"
+        f"🎯 <b>實卡高回本警報門檻：</b> 實卡 ROI >= {ALARM_ROI_THRESHOLD:.1f}% (或套利 ROI >= {max(ALARM_ROI_THRESHOLD + 5.0, 100.0):.1f}%)\n"
+        f"⚡ <b>實卡撿漏警報門檻：</b> 實卡 ΔROI >= +{ALARM_DELTA_ROI:.1f}% (且實卡 ROI >= 85%)\n"
+        f"🧹 <b>掃尾實卡變現淨得率：</b> {SELL_NET_RATE:.2f} (扣 {(1 - SELL_NET_RATE)*100:.0f}% 手續費/折價)\n"
+        f"📦 <b>PC 散包預設估值：</b> ${PC_PACK_VALUE:.1f}\n"
+        f"♻️ <b>退鑽變現折算率：</b> {DIAMOND_RATE:.2f}\n"
+        f"🔇 <b>靜音卡池清單：</b> {muted_str}\n"
+        f"🗃️ <b>當前快取卡池：</b> 共 {pools_cnt} 池 (有貨且頭獎在: {active_cnt} 池)\n"
+        f"📝 <b>記憶已推播池：</b> {alerted_cnt} 池 (跨班次無縫記憶)\n"
+        f"💎 <b>SNKRDUNK 市價表：</b> {m_ver}/{m_tot} 款已驗價\n"
+        f"🕒 <b>市價表更新時間：</b> <code>{esc(m_upd)}</code>"
+    )
+
+
+def handle_help() -> str:
+    return (
+        "🤖 <b>雲端實價雷達 雙向互動指令說明：</b>\n\n"
+        "💎 <code>/real</code> - 全站純實卡回本率 Top 10 (按二級市場真實市價排序)\n"
+        "🧹 <code>/buyout</code> - 尾盤掃尾包池試算 Top 10 (計算買斷全池鎖定淨利)\n"
+        "🎯 <code>/snipe</code> - 實卡撿漏指數 ΔROI Top 5 (剔除灌水之真大獎沉底)\n"
+        "🏆 <code>/top</code> - 全站帳面回本率 Top 10 (並列三軌與包池指標)\n"
+        "🎁 <code>/daily</code> - 每日任務 / 福利限抽卡池狀態\n"
+        "🔍 <code>/pool &lt;ID&gt;</code> (或直接傳數字如 <code>71</code>) - 查詢單池庫存、掃尾試算與提貨/退鑽建議\n"
+        "🔇 <code>/mute &lt;ID&gt;</code> / <code>/unmute &lt;ID&gt;</code> - 靜音設定 (永久同步)\n"
+        "⚙️ <code>/roi &lt;數值&gt;</code> - 調整實卡回本率報警門檻 (如 <code>/roi 95</code>)\n"
+        "⚡ <code>/delta &lt;數值&gt;</code> - 調整實卡撿漏指數門檻 (如 <code>/delta 6.0</code>)\n"
+        "📦 <code>/pc &lt;數值&gt;</code> - 調整 PC 散包估值 (如 <code>/pc 15.0</code>)\n"
+        "♻️ <code>/diamond &lt;數值&gt;</code> - 調整退鑽變現折算率 (如 <code>/diamond 0.80</code>)\n"
+        "🧹 <code>/net &lt;數值&gt;</code> - 調整實卡變現淨得率 (如 <code>/net 0.90</code> 代表扣10%摩擦)\n"
+        "🔄 <code>/refresh</code> - 立即從 GitHub 熱更新最新市價表\n"
+        "📊 <code>/status</code> - 檢視監控設定、市價覆蓋率與剩餘時間\n"
+        "❓ <code>/help</code> - 顯示此指令說明選單"
+    )
+
+
+def dispatch_tg_command(raw_text: str, start_ts: float, end_ts: float) -> str:
+    text = raw_text.strip()
+    if not text:
+        return ""
+
+    if text.isascii() and text.isdigit():
+        return get_pool_detail(int(text))
+
+    parts = text.split(maxsplit=1)
+    cmd = parts[0].lower()
+    if "@" in cmd:
+        cmd = cmd.split("@")[0]
+
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd == "/top":
+        return handle_top()
+    elif cmd == "/real":
+        return handle_real()
+    elif cmd == "/buyout":
+        return handle_buyout()
+    elif cmd == "/snipe":
+        return handle_snipe()
+    elif cmd == "/daily":
+        return handle_daily()
+    elif cmd == "/pool":
+        if arg.isascii() and arg.isdigit():
+            return get_pool_detail(int(arg))
+        else:
+            return "⚠️ 請提供卡池 ID，例如：<code>/pool 71</code> 或直接輸入 <code>71</code>"
+    elif cmd == "/mute":
+        return handle_mute(arg)
+    elif cmd == "/unmute":
+        return handle_unmute(arg)
+    elif cmd == "/roi":
+        return handle_roi(arg)
+    elif cmd == "/delta":
+        return handle_delta(arg)
+    elif cmd == "/pc":
+        return handle_pc(arg)
+    elif cmd == "/diamond":
+        return handle_diamond(arg)
+    elif cmd == "/net":
+        return handle_net(arg)
+    elif cmd == "/refresh":
+        return handle_refresh()
+    elif cmd == "/status":
+        return handle_status(start_ts, end_ts)
+    elif cmd in ["/help", "/start"]:
+        return handle_help()
+    return ""
+
+
+# ======================== 主程式 ========================
+
+_stop_requested = False
+
+
+def _handle_sigterm(_signum, _frame):
+    global _stop_requested
+    _stop_requested = True
+
+
+def main():
+    global latest_pools
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    if hasattr(signal, "SIGINT"):
+        signal.signal(signal.SIGINT, _handle_sigterm)
+    start_ts = time.time()
+    end_ts = start_ts + (RUN_DURATION_MINUTES * 60)
+
+    # 1. 註冊 Telegram 選單指令
+    setup_tg_commands()
+
+    # 2. 啟動時先抓一次最新 update_id，忽略啟動前的歷史舊訊息
+    last_update_id = init_tg_offset()
+
+    # 3. 嘗試從 GitHub 載入最新市價快取表（僅更新記憶體，不寫髒 Git 工作樹）
+    market_cache.reload_from_remote()
+    last_market_reload_ts = time.time()
+
+    # 4. 初始掃描卡池
+    try:
+        pools = scan_all_pools()
+        latest_pools = pools
+        initial_new_pools = False
+        for p in pools:
+            if p["id"] not in known_pool_ids:
+                known_pool_ids.add(p["id"])
+                initial_new_pools = True
+        if initial_new_pools:
+            save_state(sync_git=True)
+
+        active = [p for p in pools if p["rem"] > 0 and p["first_tag_rem"] > 0 and p["id"] not in MUTED_POOL_IDS]
+
+        if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.getenv("IS_RELAY", "").lower() != "true":
+            m_st = market_cache.data.get("stats") or {}
+            if len(pools) == 0:
+                err_detail = last_scan_error if last_scan_error else "未知原因 (回傳 0 池)"
+                msg = (
+                    f"⚠️ <b>GitHub 雲端監控手動啟動 - 抓取卡池為 0！</b>\n"
+                    f"將在雲端連續監控 {RUN_DURATION_MINUTES} 分鐘。\n\n"
+                    f"❌ <b>錯誤原因：</b>\n<code>{esc(err_detail)}</code>"
+                )
+            elif active:
+                top3_real = sorted(active, key=lambda x: x["real_roi"], reverse=True)[:3]
+                top3 = "\n".join([
+                    f"• <b>#{p['id']} {esc(p['name'])}</b>\n"
+                    f"  帳面 <b>{p['roi']:.1f}%</b> | 實卡 <b>{p['real_roi']:.1f}%</b> ({p['inflation_ratio']:.2f}x) | 套利 <b>{p['hybrid_roi']:.1f}%</b>{format_unverified_badge(p)}"
+                    for p in top3_real
+                ])
+                msg = (
+                    f"✅ <b>GitHub 雲端監控已手動啟動！(三軌真實市價版)</b>\n"
+                    f"將在雲端連續監控 {RUN_DURATION_MINUTES} 分鐘。\n"
+                    f"💎 SNKRDUNK 市價表：已驗價 <b>{m_st.get('verified', 0)}/{m_st.get('total', 0)}</b> 款\n\n"
+                    f"🏆 <b>目前有貨「純實卡 ROI」Top 3：</b>\n{top3}\n\n"
+                    f"💡 <i>輸入 /real 看實卡排行、/top 看帳面排行、/help 看全部指令！</i>"
+                )
+            else:
+                msg = (
+                    f"✅ <b>GitHub 雲端監控已手動啟動！</b>\n"
+                    f"將在雲端連續監控 {RUN_DURATION_MINUTES} 分鐘。\n\n"
+                    f"🏆 <b>目前共抓取 {len(pools)} 池，但尚無有貨卡池</b>"
+                )
+            send_tg(msg)
+    except Exception as e:
+        err_msg = redact_log(f"[Init] {type(e).__name__}")
+        safe_print(err_msg)
+        send_tg(f"⚠️ <b>雲端監控啟動初期掃描異常：</b>\n<code>{esc(err_msg)}</code>\n將繼續進入主監控迴圈。")
+
+    last_scan_ts = time.time()
+
+    # 主輪詢與指令監聽迴圈
+    while time.time() < end_ts and not _stop_requested:
+        try:
+            now = time.time()
+
+            # 每 15 分鐘自動熱更新一次最新市價快取表
+            if now - last_market_reload_ts >= MARKET_RELOAD_INTERVAL_SEC:
+                last_market_reload_ts = now
+                if market_cache.reload_from_remote():
+                    recalc_cached_pools()
+
+            # 檢查是否到達 60 秒定期全站掃描
+            if now - last_scan_ts >= SCAN_INTERVAL_SEC:
+                last_scan_ts = now
+                now_hk = datetime.now(HK_TZ).strftime("%H:%M:%S")
+                pools = scan_all_pools()
+                if pools:
+                    latest_pools = pools
+                safe_print(f"[{now_hk} HKT] Sync ok ({len(pools)} groups)")
+
+                state_changed = False
+                for p in pools:
+                    pid = p["id"]
+                    is_brand_new = (len(known_pool_ids) > 0 and pid not in known_pool_ids)
+                    if pid not in known_pool_ids:
+                        known_pool_ids.add(pid)
+                        state_changed = True
+
+                    if pid in MUTED_POOL_IDS:
+                        continue
+
+                    if p["rem"] == 0 or p["first_tag_rem"] == 0:
+                        if pid in alerted_history:
+                            alerted_history.pop(pid, None)
+                            state_changed = True
+                        continue
+
+                    cond_buyout = (p["buyout_real_profit"] > 0 and p["unverified_pct"] <= 20.0)
+                    cond_high_real = (p["real_roi"] >= ALARM_ROI_THRESHOLD)
+                    cond_high_hyb = (p["hybrid_roi"] >= max(ALARM_ROI_THRESHOLD + 5.0, 100.0) and p["real_roi"] >= 75.0)
+                    cond_snipe = (
+                        (p["real_delta_roi"] >= ALARM_DELTA_ROI and p["real_roi"] >= 85.0)
+                        or (p["hybrid_delta_roi"] >= ALARM_DELTA_ROI and p["hybrid_roi"] >= 95.0)
+                    )
+
+                    if cond_buyout or cond_high_real or cond_high_hyb or cond_snipe or is_brand_new:
+                        trigger_roi = max(p["real_roi"], p["hybrid_roi"])
+                        last_roi = alerted_history.get(pid)
+                        if last_roi is None or (trigger_roi - last_roi >= 2.0):
+                            alerted_history[pid] = trigger_roi
+                            state_changed = True
+                            if cond_buyout:
+                                title = f"🧹 💰 <b>發現「正淨利可掃尾包池」目標！(鎖利 +${p['buyout_real_profit']:,.0f})</b>"
+                            elif cond_high_real:
+                                title = f"💎 🔥 <b>發現「純實卡」高回本神池！(實卡 {p['real_roi']:.1f}% / 套利 {p['hybrid_roi']:.1f}%)</b>"
+                            elif cond_high_hyb:
+                                title = f"♻️ 🔥 <b>發現「雙軌退鑽套利」高價值池！(套利 {p['hybrid_roi']:.1f}% / 實卡 {p['real_roi']:.1f}%)</b>"
+                            elif cond_snipe:
+                                title = f"🎯 ⚡ <b>發現「大獎沉底撿漏」飆升池！(實卡Δ{p['real_delta_roi']:+.1f}% → {p['real_roi']:.1f}%)</b>"
+                            else:
+                                title = "🆕 <b>發現全新上架卡池！</b>"
+                            lim_badge = f" [{esc(p['limit_str'])}]" if p["limit_str"] else ""
+                            inf_tag = format_inflation_tag(p["inflation_ratio"])
+                            unv_line = f"\n⚠️ 未驗價: {p['unverified_cnt']} 款 (佔剩餘價值 {p['unverified_pct']:.0f}%)" if p["unverified_cnt"] > 0 else ""
+                            msg = (
+                                f"{title}\n\n"
+                                f"🎯 <b>#{pid} {esc(p['name'])}</b>{lim_badge}\n"
+                                f"💰 單抽: <b>{p['price']:.0f}</b> | 📦 剩餘: <b>{p['rem']} / {p['total']}</b> 張 (保底: <b>{p['min_unit']:.1f}</b>)\n"
+                                f"💎 <b>實卡</b>: ROI <b>{p['real_roi']:.1f}%</b> (Δ{p['real_delta_roi']:+.1f}%) | EV <b>{p['real_ev']:.1f}</b> ({inf_tag})\n"
+                                f"♻️ <b>套利</b>: ROI <b>{p['hybrid_roi']:.1f}%</b> (Δ{p['hybrid_delta_roi']:+.1f}%) | EV <b>{p['hybrid_ev']:.1f}</b> (退鑽{DIAMOND_RATE:.2f})\n"
+                                f"📊 <b>帳面</b>: ROI <b>{p['roi']:.1f}%</b> (Δ{p['delta_roi']:+.1f}%) | EV <b>{p['ev']:.1f}</b>\n"
+                                f"{format_buyout_line(p).strip()}{unv_line}\n"
+                                f"🎁 前排: {esc(p['top_str'])}\n\n"
+                                f"👉 <a href='{pool_url(pid)}'>點擊直接打開該卡池</a>"
+                            )
+                            send_tg(msg)
+
+                if state_changed:
+                    save_state(sync_git=True)
+
+            # 在兩次定期掃描的空檔，進行 Telegram getUpdates 長輪詢 (timeout=5)
+            time_until_scan = max(1, int(SCAN_INTERVAL_SEC - (time.time() - last_scan_ts)))
+            poll_timeout = min(5, time_until_scan)
+
+            updates = get_tg_updates(offset=last_update_id, timeout=poll_timeout)
+            for u in updates:
+                u_id = u["update_id"]
+                last_update_id = max(last_update_id, u_id + 1)
+
+                msg = u.get("message")
+                if not msg:
+                    continue
+                chat = msg.get("chat", {})
+                chat_id = str(chat.get("id", "")).strip()
+                allowed_chat_id = str(TG_CHAT_ID or "").strip()
+                if not allowed_chat_id or chat_id != allowed_chat_id:
+                    continue
+
+                text = msg.get("text", "").strip()
+                if not text:
+                    continue
+
+                msg_id = msg.get("message_id")
+                reply = dispatch_tg_command(text, start_ts, end_ts)
+                if reply:
+                    send_tg(reply, reply_to_message_id=msg_id)
+
+        except Exception as e:
+            safe_print(f"[Loop] {type(e).__name__}")
+            time.sleep(2)
+
+    if _stop_requested:
+        safe_print("[Signal] Saving state before exit...")
+        save_state(sync_git=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        safe_print(f"[Fatal] {type(e).__name__}")
+        raise SystemExit(1)

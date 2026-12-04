@@ -1,0 +1,10 @@
+{
+  "muted_pool_ids": [],
+  "alarm_roi_threshold": 95.0,
+  "alarm_delta_roi": 6.0,
+  "pc_pack_value": 15.0,
+  "diamond_rate": 0.8,
+  "sell_net_rate": 0.9,
+  "alerted_history": {},
+  "known_pool_ids": []
+}

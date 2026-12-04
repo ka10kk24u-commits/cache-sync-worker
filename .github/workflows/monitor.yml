@@ -1,0 +1,58 @@
+name: Cache Sync Worker
+
+on:
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+    inputs:
+      relay:
+        description: 'Auto-relay handover'
+        required: false
+        default: 'false'
+
+concurrency:
+  group: cache-sync-worker-group
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Run Worker
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          IS_RELAY: ${{ inputs.relay || 'false' }}
+        run: python -u monitor.py
+
+      - name: Auto-relay next shift
+        if: success() || failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ job.status }}" != "success" ]; then
+            echo "Worker exited with ${{ job.status }}, waiting 15s before auto-relay..."
+            sleep 15
+          fi
+          echo "Dispatching next worker shift..."
+          gh workflow run monitor.yml --ref main -f relay=true
