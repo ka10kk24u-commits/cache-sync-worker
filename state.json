@@ -7,7 +7,8 @@
   "sell_net_rate": 0.9,
   "alerted_history": {
     "35": 96.58,
-    "78": 54.74
+    "78": 54.74,
+    "58": 119.42
   },
   "known_pool_ids": [
     19,
