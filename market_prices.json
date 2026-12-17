@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-17T03:09:15+08:00",
+  "updated_at": "2026-12-17T09:29:45+08:00",
   "fx_rates": {
     "HKD": 1.0,
-    "USD": 7.834166,
-    "JPY": 0.048398,
-    "EUR": 8.42389,
-    "GBP": 10.059047,
-    "SGD": 6.02475,
-    "AUD": 5.044162,
-    "CAD": 5.432185,
-    "TWD": 0.236651,
-    "CNY": 1.167979,
-    "KRW": 0.005842
+    "USD": 7.835087,
+    "JPY": 0.048333,
+    "EUR": 8.371984,
+    "GBP": 9.997601,
+    "SGD": 6.011747,
+    "AUD": 5.009142,
+    "CAD": 5.415035,
+    "TWD": 0.236559,
+    "CNY": 1.167392,
+    "KRW": 0.005787
   },
   "stats": {
     "total": 376,
@@ -342,7 +342,7 @@
       "listing_count": "",
       "verified": false,
       "low_liq": false,
-      "updated_at": "2026-12-17T03:02:54+08:00"
+      "updated_at": "2026-12-17T09:29:02+08:00"
     },
     "Sylveon ex SAR [SV8a 212/187](High Class Pack \"Terastal Festival ex\")||PSA 10": {
       "name": "Sylveon ex SAR [SV8a 212/187](High Class Pack \"Terastal Festival ex\")",
@@ -954,7 +954,7 @@
       "listing_count": "",
       "verified": false,
       "low_liq": false,
-      "updated_at": "2026-12-17T03:00:53+08:00"
+      "updated_at": "2026-12-17T09:28:38+08:00"
     },
     "隨機純白卡||": {
       "name": "隨機純白卡",
@@ -1249,7 +1249,7 @@
       "cond": "S",
       "img_stem": "pkmn-tcg-en-30c-mt-4-1",
       "ref_price": 340.0,
-      "market_hkd": 971.44,
+      "market_hkd": 971.55,
       "source": "mkt_low_liq",
       "snkr_id": 903930,
       "snkr_name": "Pokemon Card Game MEGA [EN] Mini Tin \"30th Celebration\" (Lapras & Drifloon)",
@@ -1260,7 +1260,7 @@
       "listing_count": "1",
       "verified": false,
       "low_liq": true,
-      "updated_at": "2026-12-17T03:03:44+08:00"
+      "updated_at": "2026-12-17T09:29:04+08:00"
     },
     "Moltres & Zapdos & Articuno GX RR [SM12a 102/173](High Class Pack \"TAG TEAM GX Tag All Stars\")||PSA 10": {
       "name": "Moltres & Zapdos & Articuno GX RR [SM12a 102/173](High Class Pack \"TAG TEAM GX Tag All Stars\")",
@@ -3258,7 +3258,7 @@
       "listing_count": "",
       "verified": false,
       "low_liq": false,
-      "updated_at": "2026-12-17T03:02:20+08:00"
+      "updated_at": "2026-12-17T09:28:52+08:00"
     },
     "ルギアV SR:SA[s12 110/098](拡張パック「パラダイムトリガー」)||PSA 10": {
       "name": "ルギアV SR:SA[s12 110/098](拡張パック「パラダイムトリガー」)",
@@ -3852,7 +3852,7 @@
       "listing_count": "",
       "verified": false,
       "low_liq": false,
-      "updated_at": "2026-12-17T03:01:06+08:00"
+      "updated_at": "2026-12-17T09:28:39+08:00"
     },
     "Pokemon Card Game MEGA Expansion Pack \"Storm Emeralda\" Box||": {
       "name": "Pokemon Card Game MEGA Expansion Pack \"Storm Emeralda\" Box",
@@ -4158,7 +4158,7 @@
       "listing_count": "",
       "verified": false,
       "low_liq": false,
-      "updated_at": "2026-12-17T03:06:07+08:00"
+      "updated_at": "2026-12-17T09:29:18+08:00"
     },
     "ポケモンカードゲームMEGA 特別セット「30th CELEBRATION FUTURISTIC BOX」||S": {
       "name": "ポケモンカードゲームMEGA 特別セット「30th CELEBRATION FUTURISTIC BOX」",
@@ -4194,7 +4194,7 @@
       "listing_count": "",
       "verified": false,
       "low_liq": false,
-      "updated_at": "2026-12-17T03:06:10+08:00"
+      "updated_at": "2026-12-17T09:29:19+08:00"
     },
     "ポケモンカードゲームMEGA 拡張パック「30th CELEBRATION」ボックス||S": {
       "name": "ポケモンカードゲームMEGA 拡張パック「30th CELEBRATION」ボックス",
@@ -5382,7 +5382,7 @@
       "listing_count": "",
       "verified": false,
       "low_liq": false,
-      "updated_at": "2026-12-17T03:07:42+08:00"
+      "updated_at": "2026-12-17T09:29:32+08:00"
     },
     "ゴムゴムの火拳銃 R-P [OP11-114](ブースターパック「神速の拳」)||PSA 10": {
       "name": "ゴムゴムの火拳銃 R-P [OP11-114](ブースターパック「神速の拳」)",
@@ -6786,7 +6786,7 @@
       "listing_count": "",
       "verified": false,
       "low_liq": false,
-      "updated_at": "2026-12-17T03:06:01+08:00"
+      "updated_at": "2026-12-17T09:29:17+08:00"
     }
   },
   "img_index": {
