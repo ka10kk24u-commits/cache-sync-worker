@@ -1,7 +1,8 @@
 {
   "muted_pool_ids": [
     40,
-    58
+    58,
+    78
   ],
   "alarm_roi_threshold": 95.0,
   "alarm_delta_roi": 6.0,
