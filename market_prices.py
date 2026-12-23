@@ -74,6 +74,7 @@ DEFAULT_FX_TO_HKD = {
 # 英文關鍵詞過濾：用來區分商品形態與語系版本
 FOREIGN_EDITIONS = ["[CN]", "[IDN]", "[KR]", "[TC]", "[TH]"]
 JUNK_TITLE_PATTERNS = ["campaign ended", "【campaign", "キャンペーン", "抽選", "プレゼント"]
+NO_SHRINK_PATTERNS = ["[no shrink]", "no shrink", "without shrink", "シュリンクなし", "シュリンク無"]
 
 
 def normalize_condition(cond: str) -> str:
@@ -128,7 +129,24 @@ def to_hkd(amount: float, currency: str, fx_rates: dict) -> float:
 
 
 def is_voucher_card(name: str) -> bool:
-    return any(k in name for k in ["兌換卷", "兌換券", "代金券", "金幣券", "金幣卷"])
+    return any(
+        k in (name or "")
+        for k in ["兌換卷", "兌換券", "兌現卷", "兌現券", "兑换卷", "兑换券", "兑现卷", "兑现券", "代金券", "金幣券", "金幣卷"]
+    )
+
+
+def parse_voucher_coins(name: str, fallback_price: float = 0.0) -> float:
+    """從金幣兌換/兌現券名稱提取實際面額金幣，如 '550兌現卷' -> 550.0, '330金幣兌換卷' -> 330.0"""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:金幣|金币)?(?:兌換|兌現|兑换|兑现|代金)?[卷券]", str(name or ""))
+    if m:
+        try:
+            v = float(m.group(1))
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    # 若名稱未寫數字，按平台 0.92 退幣係數估算
+    return round(float(fallback_price) * 0.92, 2) if fallback_price > 0 else 0.0
 
 
 def is_bulk_card(name: str, price: float) -> bool:
@@ -254,12 +272,14 @@ def build_search_queries(name: str, desc: str) -> list:
             # 若引號內含英數前綴（例如 "30th CELEBRATION プレミアム..."），提取英數短詞
             ascii_words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'\-]*", sub)
             if len(ascii_words) >= 2:
-                short2 = " ".join(ascii_words[:2])
+                # 若詞尾為 ex (如 "Terastal Festival ex")，額外生成去掉 ex 的詞組提高搜尋命中率
+                no_ex = [w for w in ascii_words if w.lower() != "ex"]
+                short_core = " ".join((no_ex if len(no_ex) >= 2 else ascii_words)[:3])
                 if kind == "box":
-                    queries.append(f"{short2} Box")
+                    queries.append(f"{short_core} Box")
                 elif kind == "pack":
-                    queries.append(f"{short2} Pack")
-                queries.append(" ".join(ascii_words[:3]))
+                    queries.append(f"{short_core} Pack")
+                queries.append(short_core)
             if kind == "box":
                 queries.append(f"{sub} Box")
             elif kind == "pack":
@@ -293,17 +313,71 @@ def is_junk_candidate(cand_name: str, target_name: str, target_desc: str) -> boo
     if any(j in low for j in JUNK_TITLE_PATTERNS):
         return True
     target_all = f"{target_name} {target_desc}".upper()
+    target_low = f"{target_name} {target_desc}".lower()
+    # 過濾掉「無原膜 [No shrink]」盒裝，除非原卡片本身標示無膜
+    cand_no_shrink = any(p in low for p in NO_SHRINK_PATTERNS)
+    target_no_shrink = any(p in target_low for p in NO_SHRINK_PATTERNS)
+    if cand_no_shrink and not target_no_shrink:
+        return True
     # 過濾掉非目標語系版本（如中文/印尼/韓文/英文版），除非原卡片本身就是該語系
     for ed in FOREIGN_EDITIONS:
         if ed in cand_name.upper() and ed not in target_all:
             return True
-    target_is_en = ("英語版" in target_name) or ("[EN]" in target_all) or ("(EN)" in target_all)
+    target_is_en = ("英語版" in target_name) or ("[EN]" in target_all) or ("(EN)" in target_all) or ("ENGLISH VER" in target_all)
     cand_is_en = ("[EN]" in cand_name.upper()) or ("ENGLISH" in low)
     if cand_is_en and not target_is_en:
         return True
     if target_is_en and not cand_is_en:
         return True
     return False
+
+
+def parse_v2_search_candidates(payload: dict) -> list:
+    """從 SNKRDUNK /en/v2/search 回應抽取標準目錄候選（優先 rankingProducts，過濾二手個體列表並抽取數值 ID）"""
+    if not isinstance(payload, dict):
+        return []
+    search_obj = payload.get("search") or {}
+    raw_list = []
+    if isinstance(search_obj, dict):
+        raw_list.extend(search_obj.get("rankingProducts") or [])
+        raw_list.extend(search_obj.get("products") or [])
+    # 相容舊版 v1 欄位
+    raw_list.extend(payload.get("streetwears") or [])
+    raw_list.extend(payload.get("sneakers") or [])
+
+    cands = []
+    seen_ids = set()
+    for it in raw_list:
+        if not isinstance(it, dict):
+            continue
+        if it.get("isUsed") or it.get("productType") == "secondHandUsedListing":
+            continue
+        link = str(it.get("link") or "")
+        if "/used/" in link:
+            continue
+        cid = it.get("id")
+        if cid is None:
+            m_link = re.search(r"/(?:trading-cards|apparels|products)/(\d+)", link)
+            if m_link:
+                cid = int(m_link.group(1))
+            else:
+                pcode = str(it.get("productCode") or "")
+                m_code = re.search(r"(\d+)$", pcode)
+                if m_code:
+                    cid = int(m_code.group(1))
+        if cid is None:
+            continue
+        try:
+            cid_int = int(cid)
+        except (TypeError, ValueError):
+            continue
+        if cid_int in seen_ids:
+            continue
+        seen_ids.add(cid_int)
+        norm_item = dict(it)
+        norm_item["id"] = cid_int
+        cands.append(norm_item)
+    return cands
 
 
 def match_candidate(cands: list, name: str, desc: str, img_stem: str) -> tuple:
@@ -613,13 +687,15 @@ def lookup_single_card_live(session, card: dict, fx_rates: dict, existing: dict 
     ref_price = float(card.get("card_price") or 0)
     now_str = datetime.now(HK_TZ).isoformat(timespec="seconds")
 
-    use_cached_id = bool(existing and existing.get("verified") and existing.get("snkr_id"))
+    # 只要既有記錄曾成功配對 snkr_id（即便當下暫無掛單），保留 snkr_id 免除重複搜尋浪費額度（僅 404 時清除重搜）
+    use_cached_id = bool(existing and existing.get("snkr_id"))
     base = {
         "name": name,
         "cond": cond,
         "img_stem": img_stem,
         "ref_price": round(ref_price, 2),
         "market_hkd": None,
+        "sold_hkd": existing.get("sold_hkd") if existing else None,
         "source": "unverified",
         "snkr_id": existing.get("snkr_id") if use_cached_id else None,
         "snkr_name": existing.get("snkr_name", "") if use_cached_id else "",
@@ -638,9 +714,14 @@ def lookup_single_card_live(session, card: dict, fx_rates: dict, existing: dict 
         base.update({"market_hkd": round(ref_price, 2), "source": "bulk", "verified": True})
         return base
 
-    # 2. 平台金幣兌換券（實物市值 0，套利價值由退鑽/面額決定）
+    # 2. 平台金幣兌換/兌現券（實物市值 0，面額金幣記錄於 voucher_coins 供雙階段套利模型計算）
     if is_voucher_card(name):
-        base.update({"market_hkd": 0.0, "source": "voucher", "verified": True})
+        base.update({
+            "market_hkd": 0.0,
+            "voucher_coins": parse_voucher_coins(name, ref_price),
+            "source": "voucher",
+            "verified": True,
+        })
         return base
 
     # 3. 隨機神秘獎項 / 福袋佔位符 -> 標註未驗價
@@ -657,14 +738,14 @@ def lookup_single_card_live(session, card: dict, fx_rates: dict, existing: dict 
         queries = build_search_queries(name, desc)
         for q in queries:
             try:
-                url = f"{EP['mkt_base']}/en/v1/search?keyword={urllib.parse.quote(q)}&perPage=20&page=1"
+                url = f"{EP['mkt_base']}/en/v2/search?keyword={urllib.parse.quote(q)}&perPage=20&page=1"
                 r = session.get(url, timeout=12)
                 if r.status_code in (403, 429):
                     return None, "", "", f"mkt_http_{r.status_code}"
                 if r.status_code != 200:
                     continue
                 d = r.json()
-                cands = (d.get("streetwears") or []) + (d.get("sneakers") or [])
+                cands = parse_v2_search_candidates(d)
                 hit, via = match_candidate(cands, name, desc, img_stem)
                 if hit:
                     return int(hit["id"]), hit.get("name") or "", via, ""
@@ -734,6 +815,24 @@ def lookup_single_card_live(session, card: dict, fx_rates: dict, existing: dict 
                 base.update(parsed)
                 base["source"] = "verified_mkt"
                 base["verified"] = True
+                # 對高價卡盒/單卡 (>= HK$1,000) 順手讀取近期成交紀錄中位數作為掛單溢價參考
+                if mk >= 1000.0 and product_kind in ("box", "deck", "tin"):
+                    try:
+                        r_hist = session.get(f"{EP['mkt_base']}/v1/apparels/{snkr_id}/sales-history", timeout=8)
+                        if r_hist.status_code == 200:
+                            hist = r_hist.json().get("history") or []
+                            jpy_prices = [
+                                float(h.get("price"))
+                                for h in hist[:5]
+                                if isinstance(h, dict) and h.get("price") and float(h.get("price")) > 0
+                                and (not h.get("size") or str(h.get("size")).startswith("1"))
+                            ]
+                            if jpy_prices:
+                                jpy_prices.sort()
+                                med_jpy = jpy_prices[len(jpy_prices) // 2]
+                                base["sold_hkd"] = to_hkd(med_jpy, "JPY", fx_rates)
+                    except Exception:
+                        pass
                 return base
     except Exception as e:
         base["source"] = f"mkt_err:{type(e).__name__}"
@@ -860,12 +959,15 @@ def run_price_update(
     cache = MarketPriceCache(MARKET_FILE)
     cache.data["fx_rates"] = fx_rates
 
-    # 先快速探測連通性與回傳幣別
+    # 先快速探測 /en/v2/search 連通性與 API 有效性（404 也會立刻警示而非靜默跳過）
     try:
-        probe = session.get(f"{EP['mkt_base']}/en/v1/search?keyword=SV8a+217&perPage=1&page=1", timeout=12)
+        probe = session.get(f"{EP['mkt_base']}/en/v2/search?keyword=SV8a+217&perPage=1&page=1", timeout=12)
         print(f"[Probe] HTTP {probe.status_code}")
         if probe.status_code in (403, 429):
             print("[Probe] Rate limited (403/429), aborting update.")
+            raise SystemExit(1)
+        if probe.status_code != 200:
+            print(f"[Probe] Unexpected HTTP {probe.status_code} on search endpoint, aborting update.")
             raise SystemExit(1)
     except SystemExit:
         raise

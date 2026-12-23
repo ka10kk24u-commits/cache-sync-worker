@@ -2,7 +2,8 @@ name: Cache Sync Worker
 
 on:
   schedule:
-    - cron: '13,43 * * * *'
+    # 主接力由 Auto-relay 無縫交棒；此 cron 改為每 3 小時保底巡檢，避免每 30 分鐘撞車產生大量 cancelled 紀錄
+    - cron: '13 */3 * * *'
   workflow_dispatch:
     inputs:
       relay:
