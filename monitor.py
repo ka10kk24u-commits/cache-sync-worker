@@ -55,9 +55,16 @@ DEFAULT_STATE = {
     "custom_prices": {},
     "alerted_history": {},
     "known_pool_ids": [],
+    "active_pool_ids": [],
+    "offline_pool_ids": [],
     "sold_out_pool_ids": [],
     "last_prices": {},
+    "last_rems": {},
+    "pool_names": {},
 }
+
+MIN_FULL_LIST_POOLS = 15   # 全站完整列表門檻，防止 API 異常或維護截斷誤報下架
+OFFLINE_CONFIRM_STREAK = 2 # 連續 2 次完整列表均未出現才確認下架（約 20 秒內，零單次抖動誤報）
 
 
 def redact_log(msg) -> str:
@@ -135,6 +142,8 @@ def load_state() -> dict:
                     for k, v in (raw_hist.items() if isinstance(raw_hist, dict) else [])
                 }
                 state["known_pool_ids"] = [int(x) for x in (state.get("known_pool_ids") or [])]
+                state["active_pool_ids"] = [int(x) for x in (state.get("active_pool_ids") or [])]
+                state["offline_pool_ids"] = [int(x) for x in (state.get("offline_pool_ids") or [])]
                 state["sold_out_pool_ids"] = [int(x) for x in (state.get("sold_out_pool_ids") or [])]
                 raw_prices = state.get("last_prices")
                 state["last_prices"] = {
@@ -142,10 +151,23 @@ def load_state() -> dict:
                     for k, v in (raw_prices.items() if isinstance(raw_prices, dict) else [])
                     if _safe_float(v, 0.0) > 0
                 }
+                raw_rems = state.get("last_rems")
+                state["last_rems"] = {
+                    str(k): int(_safe_float(v, -1.0))
+                    for k, v in (raw_rems.items() if isinstance(raw_rems, dict) else [])
+                    if int(_safe_float(v, -1.0)) >= 0
+                }
+                raw_names = state.get("pool_names")
+                state["pool_names"] = {
+                    str(k): str(v).strip()
+                    for k, v in (raw_names.items() if isinstance(raw_names, dict) else [])
+                    if str(v).strip()
+                }
                 safe_print(
                     f"[State] Loaded {STATE_FILE}: muted={len(state['muted_pool_ids'])}, "
-                    f"watched={state['watched_pool_ids']}, custom_px={len(state['custom_prices'])}, "
-                    f"roi_th={state['alarm_roi_threshold']}%, pools={len(state['known_pool_ids'])}"
+                    f"watched={state['watched_pool_ids']}, offline={len(state['offline_pool_ids'])}, "
+                    f"custom_px={len(state['custom_prices'])}, roi_th={state['alarm_roi_threshold']}%, "
+                    f"pools={len(state['known_pool_ids'])}"
                 )
                 return state
         except Exception as e:
@@ -166,8 +188,12 @@ COIN_COST_RATE = float(_init_state["coin_cost_rate"])
 CUSTOM_PRICES = dict(_init_state.get("custom_prices") or {})
 alerted_history = {int(k): float(v) for k, v in _init_state.get("alerted_history", {}).items()}
 known_pool_ids = set(int(x) for x in _init_state.get("known_pool_ids", []))
+active_pool_ids = set(int(x) for x in _init_state.get("active_pool_ids", []))
+offline_pool_ids = set(int(x) for x in _init_state.get("offline_pool_ids", []))
 sold_out_pool_ids = set(int(x) for x in _init_state.get("sold_out_pool_ids", []))
 last_prices = {int(k): float(v) for k, v in _init_state.get("last_prices", {}).items()}
+last_rems = {int(k): int(v) for k, v in _init_state.get("last_rems", {}).items()}
+pool_names = {int(k): str(v) for k, v in _init_state.get("pool_names", {}).items()}
 
 # 使用執行緒隔離之 curl_cffi Session 偽裝真實 Chrome TLS 指紋
 _thread_local = threading.local()
@@ -183,6 +209,8 @@ market_cache = MarketPriceCache(MARKET_FILE)
 last_scan_error = ""
 latest_pools = []
 _pool_snapshot_cache = {}  # pid -> {"sig": tuple, "info": dict, "meta": dict, "ts": float}
+_missing_streak = {}       # pid -> 連續未出現於完整列表之次數
+_last_full_scan_meta = {"seen_pids": set(), "all_count": 0}
 _api_backoff_until = 0.0
 _state_dirty = False
 _last_git_sync_ts = 0.0
@@ -211,11 +239,23 @@ def save_state(sync_git: bool = True, force_git: bool = False):
             if math.isfinite(float(v))
         },
         "known_pool_ids": sorted(list(known_pool_ids)),
+        "active_pool_ids": sorted(list(active_pool_ids)),
+        "offline_pool_ids": sorted(list(offline_pool_ids)),
         "sold_out_pool_ids": sorted(list(sold_out_pool_ids)),
         "last_prices": {
             str(k): round(_safe_float(v, 0.0), 2)
             for k, v in sorted(last_prices.items())
             if math.isfinite(_safe_float(v, 0.0)) and _safe_float(v, 0.0) > 0
+        },
+        "last_rems": {
+            str(k): int(v)
+            for k, v in sorted(last_rems.items())
+            if int(v) >= 0
+        },
+        "pool_names": {
+            str(k): str(v).strip()
+            for k, v in sorted(pool_names.items())
+            if str(v).strip()
         },
     }
     try:
@@ -980,6 +1020,8 @@ def fetch_single_pool(p_meta: dict, abort_event: threading.Event = None):
 def scan_all_pools() -> list:
     global last_scan_error, _api_backoff_until
     last_scan_error = ""
+    _last_full_scan_meta["seen_pids"] = set()
+    _last_full_scan_meta["all_count"] = 0
     now_ts = time.time()
     if now_ts < _api_backoff_until:
         wait_rem = int(_api_backoff_until - now_ts)
@@ -1016,8 +1058,10 @@ def scan_all_pools() -> list:
             last_scan_error = err
             return []
         results_data = res_json.get("results")
+        expected_all_count = 0
         if isinstance(results_data, dict):
             pools_meta = results_data.get("data", [])
+            expected_all_count = int(_safe_float(results_data.get("AllCount"), 0.0))
         elif isinstance(results_data, list):
             pools_meta = results_data
         else:
@@ -1054,10 +1098,14 @@ def scan_all_pools() -> list:
         else:
             to_fetch.append(p)
 
-    # 清除已下架卡池之舊快照
-    for old_pid in list(_pool_snapshot_cache.keys()):
-        if old_pid not in seen_pids:
-            _pool_snapshot_cache.pop(old_pid, None)
+    _last_full_scan_meta["seen_pids"] = set(seen_pids)
+    _last_full_scan_meta["all_count"] = expected_all_count
+
+    # 僅在取得完整列表時清除已下架卡池之舊快照，避免短暫維護截斷誤清
+    if len(seen_pids) >= MIN_FULL_LIST_POOLS and (expected_all_count <= 0 or len(seen_pids) >= min(expected_all_count, 100)):
+        for old_pid in list(_pool_snapshot_cache.keys()):
+            if old_pid not in seen_pids:
+                _pool_snapshot_cache.pop(old_pid, None)
 
     if to_fetch:
         abort_event = threading.Event()
@@ -1082,12 +1130,78 @@ def scan_all_pools() -> list:
     return results
 
 
+def check_offline_pools(seen_pids: set, expected_all_count: int = 0, silent: bool = False) -> bool:
+    """
+    比對完整卡池列表與 active_pool_ids，偵測官方直接下架／隱藏之卡池：
+    - 嚴格防誤報守衛：全站列表須 >= MIN_FULL_LIST_POOLS、未遭分頁截斷、且未單次蒸發 >40% 卡池。
+    - 連續 OFFLINE_CONFIRM_STREAK 次完整列表未出現才確認下架，同時加入 offline_pool_ids 並重置 alerted_history，
+      確保日後原 ID 重新上架時 20 秒內必定秒報；若為 WATCHED_POOL_IDS 則立即推播下架通知。
+    """
+    global latest_pools
+    if not seen_pids or not active_pool_ids:
+        return False
+    if len(seen_pids) < MIN_FULL_LIST_POOLS:
+        return False
+    if expected_all_count > 0 and len(seen_pids) < min(expected_all_count, 100):
+        return False
+    if len(seen_pids) < int(len(active_pool_ids) * 0.6):
+        safe_print(f"[Offline] Guard triggered: seen={len(seen_pids)} vs active={len(active_pool_ids)}, skipping")
+        return False
+
+    for pid in seen_pids:
+        _missing_streak.pop(pid, None)
+
+    missing = sorted(active_pool_ids - seen_pids)
+    if not missing:
+        return False
+
+    state_changed = False
+    confirmed_offline = []
+
+    for pid in missing:
+        streak = OFFLINE_CONFIRM_STREAK if silent else (_missing_streak.get(pid, 0) + 1)
+        if streak < OFFLINE_CONFIRM_STREAK:
+            _missing_streak[pid] = streak
+            continue
+
+        _missing_streak.pop(pid, None)
+        active_pool_ids.discard(pid)
+        offline_pool_ids.add(pid)
+        alerted_history.pop(pid, None)
+        _pool_snapshot_cache.pop(pid, None)
+        confirmed_offline.append(pid)
+        state_changed = True
+        safe_print(f"[Offline] Pool #{pid} confirmed delisted/offline")
+
+        if not silent and pid in WATCHED_POOL_IDS and pid not in MUTED_POOL_IDS:
+            pname = pool_names.get(pid) or f"Pool #{pid}"
+            prev_rem = last_rems.get(pid)
+            prev_price = last_prices.get(pid, 0.0)
+            rem_str = f"{prev_rem} 張" if prev_rem is not None else "未知"
+            price_str = f"${prev_price:.2f}" if prev_price > 0 else "未知"
+            msg = (
+                f"⚠️ 📴 <b>關注池「已下架／隱藏」通知！</b>\n\n"
+                f"🎯 <b>#{pid} {esc(pname)}</b> 🔭\n"
+                f"💰 下架前單抽: <b>{price_str}</b> | 📦 下架前剩餘: <b>{rem_str}</b>\n"
+                f"📊 全站目前在架卡池數: <b>{len(seen_pids)}</b> 池\n\n"
+                f"🔄 <i>已自動標記為離線並重置推播鎖，若官方日後重新上架（原 ID 重開），{FAST_SCAN_INTERVAL_SEC} 秒狙擊手將第一時間秒報！</i>"
+            )
+            send_tg(msg)
+
+    if confirmed_offline and latest_pools:
+        off_set = set(confirmed_offline)
+        latest_pools = [p for p in latest_pools if p["id"] not in off_set]
+
+    return state_changed
+
+
 def fast_snipe_check() -> list:
     """
-    15 秒輕量級高頻狙擊：
+    20 秒輕量級高頻狙擊：
     僅發送 1 次列表請求偵測所有池的 (rem, price, updated_at)：
-    - 若偵測到 0 -> >0 補貨重開、單抽降價、新上架 ID、或關注/小池/高實卡池庫存變動，
-      才立刻拉取異動池明細並回傳異動清單（閒置時 0 次詳情請求，零風控風險）。
+    - 同步檢查是否有卡池從完整列表下架（確認後立即推播關注池下架並標記離線待重開）。
+    - 若偵測到下架重開、0 -> >0 補貨重開、單抽降價、新上架 ID、關注池庫存變動（開抽/售罄）、
+      或小池/高實卡池異動，才拉取異動池明細（優先處理關注池與重開池，閒置時 0 次詳情請求）。
     """
     global _api_backoff_until, latest_pools
     now_ts = time.time()
@@ -1112,6 +1226,7 @@ def fast_snipe_check() -> list:
             safe_print("[FastSnipe] Soft rate-limit detected, pausing 45s")
             return []
         results_data = res_json.get("results")
+        expected_all_count = int(_safe_float(results_data.get("AllCount"), 0.0)) if isinstance(results_data, dict) else 0
         pools_meta = (
             results_data.get("data", []) if isinstance(results_data, dict)
             else (results_data if isinstance(results_data, list) else [])
@@ -1121,8 +1236,18 @@ def fast_snipe_check() -> list:
     except Exception:
         return []
 
+    # 先蒐集完整列表 ID（含靜音池）做下架偵測，避免靜音池被誤判為消失
+    all_seen_pids = set()
+    for p in pools_meta:
+        try:
+            all_seen_pids.add(int(p.get("card_sort_id")))
+        except (TypeError, ValueError):
+            continue
+    if check_offline_pools(all_seen_pids, expected_all_count, silent=False):
+        save_state(sync_git=True, force_git=False)
+
     prev_metrics = {p["id"]: p for p in latest_pools}
-    urgent_metas = []
+    urgent_candidates = []  # (priority, p_meta)
 
     for p in pools_meta:
         try:
@@ -1138,10 +1263,13 @@ def fast_snipe_check() -> list:
         cached = _pool_snapshot_cache.get(pid_int)
         prev_m = prev_metrics.get(pid_int)
         prev_price = last_prices.get(pid_int, 0.0)
+        prev_rem = last_rems.get(pid_int)
 
         is_new = (len(known_pool_ids) > 0 and pid_int not in known_pool_ids)
+        is_relisted = (pid_int in offline_pool_ids)
         is_restock = (pid_int in sold_out_pool_ids and rem_int > 0)
         is_price_drop = (prev_price > 0 and draw_price > 0 and draw_price <= prev_price - 1.0 and draw_price <= prev_price * 0.99)
+        watched_rem_changed = (pid_int in WATCHED_POOL_IDS and prev_rem is not None and rem_int >= 0 and rem_int != prev_rem)
         is_priority = (
             pid_int in WATCHED_POOL_IDS
             or (0 < tot_int <= 250)
@@ -1150,13 +1278,20 @@ def fast_snipe_check() -> list:
         )
         sig_changed = bool(cached and sig_valid and cached["sig"] != sig)
 
-        if is_new or is_restock or is_price_drop or (is_priority and sig_changed):
-            urgent_metas.append(p)
+        if is_relisted or is_restock or watched_rem_changed or (pid_int in WATCHED_POOL_IDS and sig_changed):
+            urgent_candidates.append((0, p))
+        elif is_new or is_price_drop:
+            urgent_candidates.append((1, p))
+        elif is_priority and sig_changed:
+            urgent_candidates.append((2, p))
 
-    if not urgent_metas:
+    if not urgent_candidates:
         return []
 
-    # 單次高頻狙擊上限 3 個池，確保請求頻率安全溫和
+    urgent_candidates.sort(key=lambda item: item[0])
+    urgent_metas = [item[1] for item in urgent_candidates]
+
+    # 單次高頻狙擊上限 3 個池（關注池與重開池優先），確保請求頻率安全溫和
     updated_pools = []
     abort_event = threading.Event()
     for p_meta in urgent_metas[:3]:
@@ -1744,11 +1879,34 @@ def handle_unmute(arg: str) -> str:
     return f"🔊 已將卡池 <b>#{pid}</b> 移出靜音名單。\n目前靜音卡池：<code>{muted_list}</code>\n<i>(已同步至 GitHub 永久記憶)</i>"
 
 
+def _format_watched_status_list() -> str:
+    if not WATCHED_POOL_IDS:
+        return "無"
+    live_map = {p["id"]: p for p in latest_pools}
+    parts = []
+    for x in sorted(WATCHED_POOL_IDS):
+        if x in live_map:
+            p = live_map[x]
+            st = "售罄" if p["rem"] == 0 else f"{p['rem']}/{p['total']}"
+            parts.append(f"#{x}({st})")
+        elif x in offline_pool_ids:
+            parts.append(f"#{x}(下架待重開)")
+        elif x in sold_out_pool_ids:
+            parts.append(f"#{x}(售罄)")
+        else:
+            parts.append(f"#{x}")
+    return ", ".join(parts)
+
+
 def handle_watch(arg: str) -> str:
     arg_s = arg.strip()
     if not arg_s:
-        wl = ", ".join(f"#{x}" for x in sorted(WATCHED_POOL_IDS)) if WATCHED_POOL_IDS else "無"
-        return f"🔭 <b>目前 {FAST_SCAN_INTERVAL_SEC} 秒高頻狙擊 & 補貨追蹤清單：</b> {wl}\n<i>輸入 <code>/watch 74</code> 新增，或 <code>/unwatch 74</code> 移除。</i>"
+        wl = _format_watched_status_list()
+        return (
+            f"🔭 <b>目前 {FAST_SCAN_INTERVAL_SEC} 秒高頻狙擊 & 異動追蹤清單：</b> {wl}\n"
+            f"<i>監測項目：下架重開、補貨重開、滿池開抽、售罄歸零、下架消失。</i>\n"
+            f"<i>輸入 <code>/watch 74</code> 新增，或 <code>/unwatch 74</code> 移除。</i>"
+        )
     added = []
     for tok in re.split(r"[\s,]+", arg_s):
         if tok.isascii() and tok.isdigit():
@@ -1758,8 +1916,8 @@ def handle_watch(arg: str) -> str:
     if not added:
         return "⚠️ 請輸入正確的卡池 ID，例如：<code>/watch 68 74</code>"
     save_state(sync_git=True, force_git=True)
-    wl = sorted(list(WATCHED_POOL_IDS))
-    return f"🔭 已將 <b>{', '.join(f'#{x}' for x in added)}</b> 加入 {FAST_SCAN_INTERVAL_SEC} 秒高頻狙擊與補貨追蹤！\n目前追蹤清單：<code>{wl}</code>\n<i>(已同步至 GitHub 永久記憶)</i>"
+    wl = _format_watched_status_list()
+    return f"🔭 已將 <b>{', '.join(f'#{x}' for x in added)}</b> 加入 {FAST_SCAN_INTERVAL_SEC} 秒高頻狙擊與異動追蹤！\n目前追蹤清單：{wl}\n<i>(已同步至 GitHub 永久記憶)</i>"
 
 
 def handle_unwatch(arg: str) -> str:
@@ -1917,11 +2075,12 @@ def handle_status(start_ts: float, end_ts: float) -> str:
     rem_min = remaining_sec // 60
     rem_sec = remaining_sec % 60
     muted_str = ", ".join(f"#{x}" for x in sorted(MUTED_POOL_IDS)) if MUTED_POOL_IDS else "無"
-    watch_str = ", ".join(f"#{x}" for x in sorted(WATCHED_POOL_IDS)) if WATCHED_POOL_IDS else "無"
+    watch_str = _format_watched_status_list()
     custom_str = f"{len(CUSTOM_PRICES)} 項" if CUSTOM_PRICES else "無"
     pools_cnt = len(latest_pools)
     active_cnt = len([p for p in latest_pools if p["rem"] > 0 and p["first_tag_rem"] > 0])
     alerted_cnt = len(alerted_history)
+    offline_cnt = len(offline_pool_ids)
 
     m_stats = market_cache.data.get("stats") or {}
     m_ver = m_stats.get("verified", 0)
@@ -1938,7 +2097,7 @@ def handle_status(start_ts: float, end_ts: float) -> str:
         f"🧹 <b>掃尾實卡變現淨得率：</b> {SELL_NET_RATE:.2f} (扣 {(1 - SELL_NET_RATE)*100:.0f}% 手續費/折價)\n"
         f"🪙 <b>有效進幣成本係數：</b> {COIN_COST_RATE:.3f} | ♻️ <b>退鑽率：</b> {DIAMOND_RATE:.2f} | 📦 <b>散包：</b> ${PC_PACK_VALUE:.1f}\n"
         f"🏷️ <b>自訂估值覆寫：</b> {custom_str} | 🔇 <b>靜音名單：</b> {muted_str}\n"
-        f"🗃️ <b>當前快取卡池：</b> 共 {pools_cnt} 池 (有貨且頭獎在: {active_cnt} 池)\n"
+        f"🗃️ <b>當前快取卡池：</b> 共 {pools_cnt} 池 (有貨且頭獎在: {active_cnt} 池 | 離線待重開: {offline_cnt} 池)\n"
         f"📝 <b>記憶已推播池：</b> {alerted_cnt} 池 (跨班次無縫記憶)\n"
         f"💎 <b>SNKRDUNK 市價表：</b> {m_ver}/{m_tot} 款已驗價\n"
         f"🕒 <b>市價表更新時間：</b> <code>{esc(m_upd)}</code>"
@@ -2034,21 +2193,47 @@ def dispatch_tg_command(raw_text: str, start_ts: float, end_ts: float) -> str:
 def evaluate_pool_alerts(pools: list) -> bool:
     """
     統一評估所有異動或掃描到的卡池：
-    支援 7 種警報：補貨重開 (0->N)、單抽降價、正淨利掃尾包池、純實卡高回本、雙軌套利、實卡撿漏飆升、全新上架。
+    支援 10 種警報：下架重開、補貨重開 (0->N)、關注池售罄歸零 (>0->0)、關注池滿池開抽、
+    單抽降價、正淨利掃尾包池、純實卡高回本、雙軌套利、實卡撿漏飆升、全新上架。
+    （關注池下架消失由 check_offline_pools 負責。）
     回傳 state_changed (bool)。
     """
     state_changed = False
     for p in pools:
         pid = p["id"]
+        is_watched = (pid in WATCHED_POOL_IDS)
+        is_muted = (pid in MUTED_POOL_IDS)
+
         is_brand_new = (len(known_pool_ids) > 0 and pid not in known_pool_ids)
         if pid not in known_pool_ids:
             known_pool_ids.add(pid)
             state_changed = True
 
-        # 追蹤售罄與補貨重開 (0 -> >0)
+        if pid not in active_pool_ids:
+            active_pool_ids.add(pid)
+            state_changed = True
+        _missing_streak.pop(pid, None)
+
+        cur_name = str(p.get("name") or "").strip()
+        if cur_name and pool_names.get(pid) != cur_name:
+            pool_names[pid] = cur_name
+            state_changed = True
+
+        # 追蹤離線重開、售罄歸零 (>0 -> 0)、補貨重開 (0 -> >0) 與滿池開抽
+        was_offline = (pid in offline_pool_ids)
         was_sold_out = (pid in sold_out_pool_ids)
-        is_restock = (was_sold_out and p["rem"] > 0)
-        if p["rem"] == 0:
+        prev_rem = last_rems.get(pid)
+        cur_rem = int(p["rem"])
+
+        if was_offline:
+            offline_pool_ids.discard(pid)
+            state_changed = True
+
+        is_relisted = (was_offline and cur_rem > 0)
+        is_restock = (was_sold_out and not was_offline and cur_rem > 0)
+        just_sold_out = (cur_rem == 0 and not was_sold_out and not was_offline and prev_rem is not None and prev_rem > 0)
+
+        if cur_rem == 0:
             if not was_sold_out:
                 sold_out_pool_ids.add(pid)
                 state_changed = True
@@ -2056,6 +2241,22 @@ def evaluate_pool_alerts(pools: list) -> bool:
             if was_sold_out:
                 sold_out_pool_ids.discard(pid)
                 state_changed = True
+
+        is_watched_started = (
+            is_watched
+            and not is_muted
+            and not is_relisted
+            and not is_restock
+            and not is_brand_new
+            and p["total"] > 0
+            and 0 < cur_rem < p["total"]
+            and prev_rem is not None
+            and prev_rem >= p["total"]
+        )
+
+        if prev_rem != cur_rem:
+            last_rems[pid] = cur_rem
+            state_changed = True
 
         # 追蹤單抽降價
         prev_price = last_prices.get(pid, 0.0)
@@ -2065,17 +2266,32 @@ def evaluate_pool_alerts(pools: list) -> bool:
             last_prices[pid] = cur_price
             state_changed = True
 
-        if pid in MUTED_POOL_IDS:
+        if is_muted:
             continue
 
-        if p["rem"] == 0 or p["first_tag_rem"] == 0:
+        if cur_rem == 0:
+            if just_sold_out and is_watched:
+                msg = (
+                    f"🚨 🚫 <b>關注池「已售罄歸零」通知！</b>\n\n"
+                    f"🎯 <b>#{pid} {esc(p['name'])}</b> 🔭\n"
+                    f"📦 庫存變化: <b>{prev_rem} → 0 / {p['total']}</b> 張\n"
+                    f"💰 單抽: <b>{p['price']:.2f}</b>\n\n"
+                    f"🔄 <i>已標記為售罄追蹤，一旦補貨重開 (0 → &gt;0) 將 {FAST_SCAN_INTERVAL_SEC} 秒內秒報！</i>\n"
+                    f"👉 <a href='{pool_url(pid)}'>查看卡池頁面</a>"
+                )
+                send_tg(msg)
+            if pid in alerted_history:
+                alerted_history.pop(pid, None)
+                state_changed = True
+            continue
+
+        if p["first_tag_rem"] == 0:
             if pid in alerted_history:
                 alerted_history.pop(pid, None)
                 state_changed = True
             continue
 
         is_voucher_pool = (p.get("voucher_pct", 0.0) >= 80.0)
-        is_watched = (pid in WATCHED_POOL_IDS)
 
         cond_buyout = (not is_voucher_pool and p["buyout_real_profit"] > 0 and p["unverified_pct"] <= 20.0)
         cond_high_real = (not is_voucher_pool and p["real_roi"] >= ALARM_ROI_THRESHOLD)
@@ -2089,8 +2305,8 @@ def evaluate_pool_alerts(pools: list) -> bool:
             )
         )
 
-        # 補貨重開、降價、全新上架為即時事件（無視 last_roi 鎖直接推播）
-        immediate_event = is_restock or is_price_drop or is_brand_new
+        # 下架重開、補貨重開、降價、全新上架、關注池滿池開抽為即時事件（無視 last_roi 鎖直接推播）
+        immediate_event = is_relisted or is_restock or is_price_drop or is_brand_new or is_watched_started
 
         if immediate_event or cond_buyout or cond_high_real or cond_high_hyb or cond_snipe:
             trigger_roi = max(p["real_roi"], p["hybrid_roi"])
@@ -2098,10 +2314,22 @@ def evaluate_pool_alerts(pools: list) -> bool:
             if immediate_event or last_roi is None or (trigger_roi - last_roi >= 2.0):
                 alerted_history[pid] = trigger_roi
                 state_changed = True
-                if is_restock:
+                extra_draw_line = ""
+                if is_relisted:
+                    title = f"🚨 🔓 <b>卡池「下架重開」秒報！(重新上架 {p['rem']}/{p['total']} 張 | 實卡 {p['real_roi']:.1f}%)</b>"
+                elif is_restock:
                     title = f"🚨 🔄 <b>卡池「補貨重開」秒報！(0 → {p['rem']} 張 | 實卡 {p['real_roi']:.1f}%)</b>"
                 elif is_price_drop:
                     title = f"📉 💰 <b>卡池「單抽降價」警報！(${prev_price:.0f} → ${cur_price:.0f} | 實卡 {p['real_roi']:.1f}%)</b>"
+                elif is_watched_started:
+                    drawn_now = prev_rem - cur_rem
+                    bonus_tag = ""
+                    if cond_buyout:
+                        bonus_tag = " | 🟢鎖利可包!"
+                    elif cond_snipe:
+                        bonus_tag = f" | ⚡Δ{p['real_delta_roi']:+.1f}%飆升!"
+                    title = f"👀 🔥 <b>關注池「有人開抽」提示！({prev_rem} → {cur_rem}/{p['total']} 張，剛抽 {drawn_now} 抽{bonus_tag})</b>"
+                    extra_draw_line = f"\n🏆 <b>頭獎剩餘:</b> <b>{p['first_tag_rem']} / {p['first_tag_total']}</b> 張 ({esc(p['first_tag_name'])})"
                 elif cond_buyout:
                     title = f"🧹 💰 <b>發現「正淨利可掃尾包池」目標！(鎖利 +${p['buyout_real_profit']:,.0f})</b>"
                 elif cond_high_real:
@@ -2124,7 +2352,7 @@ def evaluate_pool_alerts(pools: list) -> bool:
                 msg = (
                     f"{title}\n\n"
                     f"🎯 <b>#{pid} {esc(p['name'])}</b>{watch_badge}{lim_badge}\n"
-                    f"💰 單抽: <b>{p['price']:.2f}</b> | 📦 剩餘: <b>{p['rem']} / {p['total']}</b> 張 (保底: <b>{p['min_unit']:.1f}</b>)\n"
+                    f"💰 單抽: <b>{p['price']:.2f}</b> | 📦 剩餘: <b>{p['rem']} / {p['total']}</b> 張 (保底: <b>{p['min_unit']:.1f}</b>){extra_draw_line}\n"
                     f"💎 <b>實卡</b>: ROI <b>{p['real_roi']:.1f}%</b> (Δ{p['real_delta_roi']:+.1f}%) | EV <b>{p['real_ev']:.1f}</b> ({inf_tag})\n"
                     f"♻️ <b>套利</b>: ROI <b>{p['hybrid_roi']:.1f}%</b> (Δ{p['hybrid_delta_roi']:+.1f}%) | EV <b>{p['hybrid_ev']:.1f}</b> (退鑽{DIAMOND_RATE:.2f})\n"
                     f"📊 <b>帳面</b>: ROI <b>{p['roi']:.1f}%</b> (Δ{p['delta_roi']:+.1f}%) | EV <b>{p['ev']:.1f}</b>{coin_line}\n"
@@ -2166,27 +2394,43 @@ def main():
     market_cache.reload_from_remote()
     last_market_reload_ts = time.time()
 
-    # 4. 初始掃描卡池並初始化售罄/價格基準
+    # 4. 初始掃描卡池並初始化在架/離線/售罄/庫存/價格基準
     try:
         pools = scan_all_pools()
         latest_pools = pools
         initial_state_dirty = False
-        for p in pools:
-            pid = p["id"]
-            if pid not in known_pool_ids:
+        seen_init = set(_last_full_scan_meta.get("seen_pids") or [])
+        all_cnt_init = int(_last_full_scan_meta.get("all_count") or 0)
+        was_uninitialized_active = (len(active_pool_ids) == 0)
+
+        if was_uninitialized_active and len(seen_init) >= MIN_FULL_LIST_POOLS:
+            # 首次啟動或升級遷移：靜默初始化所有基準狀態，將已知但目前不在架上的卡池（如 #68/#74）歸入 offline_pool_ids 並清推播鎖
+            active_pool_ids.update(seen_init)
+            for off_pid in (known_pool_ids - seen_init):
+                offline_pool_ids.add(off_pid)
+                alerted_history.pop(off_pid, None)
+            for p in pools:
+                pid = p["id"]
                 known_pool_ids.add(pid)
+                cur_name = str(p.get("name") or "").strip()
+                if cur_name:
+                    pool_names[pid] = cur_name
+                if p["rem"] == 0:
+                    sold_out_pool_ids.add(pid)
+                if p["price"] > 0 and pid not in last_prices:
+                    last_prices[pid] = p["price"]
+                if pid not in last_rems:
+                    last_rems[pid] = int(p["rem"])
+            initial_state_dirty = True
+        elif not was_uninitialized_active and pools:
+            # 正常跨班次接力：直接評估換班空檔內發生的下架、重開、補貨、開抽、售罄與新上架事件
+            if seen_init and check_offline_pools(seen_init, all_cnt_init, silent=False):
                 initial_state_dirty = True
-            if p["rem"] == 0 and pid not in sold_out_pool_ids:
-                sold_out_pool_ids.add(pid)
+            if evaluate_pool_alerts(pools):
                 initial_state_dirty = True
-            elif p["rem"] > 0 and pid in sold_out_pool_ids:
-                # 換班期間發生補貨，先保留於 sold_out_pool_ids 讓下一輪 evaluate_pool_alerts 立即觸發補貨通知
-                pass
-            if p["price"] > 0 and pid not in last_prices:
-                last_prices[pid] = p["price"]
-                initial_state_dirty = True
+
         if initial_state_dirty:
-            save_state(sync_git=True, force_git=False)
+            save_state(sync_git=True, force_git=True)
 
         active = [
             p for p in pools
@@ -2211,13 +2455,13 @@ def main():
                     f"  實卡 <b>{p['real_roi']:.1f}%</b> ({p['inflation_ratio']:.2f}x) | 套利 <b>{p['hybrid_roi']:.1f}%</b> | 帳面 {p['roi']:.1f}%{format_unverified_badge(p)}"
                     for p in top3_real
                 ])
-                wl_str = ", ".join(f"#{x}" for x in sorted(WATCHED_POOL_IDS)) if WATCHED_POOL_IDS else "無"
+                wl_str = _format_watched_status_list()
                 msg = (
-                    f"✅ <b>雲端實價雷達已手動啟動！(聖誕活動 + {FAST_SCAN_INTERVAL_SEC}s高頻狙擊版)</b>\n"
+                    f"✅ <b>雲端實價雷達已手動啟動！(關注池下架/售罄/開抽/重開追蹤版)</b>\n"
                     f"將在雲端連續監控 {RUN_DURATION_MINUTES} 分鐘。\n"
-                    f"💎 市價表：已驗價 <b>{m_st.get('verified', 0)}/{m_st.get('total', 0)}</b> 款 | 🔭 {FAST_SCAN_INTERVAL_SEC}s狙擊: {wl_str}\n\n"
+                    f"💎 市價表：已驗價 <b>{m_st.get('verified', 0)}/{m_st.get('total', 0)}</b> 款 | 🔭 {FAST_SCAN_INTERVAL_SEC}s追蹤: {wl_str}\n\n"
                     f"🏆 <b>目前有貨「純實卡 ROI」Top 3：</b>\n{top3}\n\n"
-                    f"💡 <i>輸入 /xmas 看聖誕複利面板、/sim 74 10 模擬勝率與止盈線！</i>"
+                    f"💡 <i>輸入 /xmas 看聖誕複利面板、/watch 查看關注池即時狀態！</i>"
                 )
             else:
                 msg = (
@@ -2254,10 +2498,18 @@ def main():
                 if pools:
                     latest_pools = pools
                 safe_print(f"[{now_hk} HKT] Sync ok ({len(pools)} groups)")
-                if evaluate_pool_alerts(pools):
+                off_changed = False
+                if pools and _last_full_scan_meta.get("seen_pids"):
+                    off_changed = check_offline_pools(
+                        _last_full_scan_meta.get("seen_pids") or set(),
+                        int(_last_full_scan_meta.get("all_count") or 0),
+                        silent=False,
+                    )
+                al_changed = evaluate_pool_alerts(pools) if pools else False
+                if off_changed or al_changed:
                     save_state(sync_git=True, force_git=False)
 
-            # B. 每 15 秒輕量級高頻狙擊（1 次列表請求偵測補貨/降價/小池異動）
+            # B. 每 20 秒輕量級高頻狙擊（1 次列表請求偵測下架/重開/補貨/開抽/降價/小池異動）
             elif now - last_fast_ts >= FAST_SCAN_INTERVAL_SEC:
                 last_fast_ts = now
                 changed_pools = fast_snipe_check()
