@@ -80,5 +80,48 @@
   "sent_report_dates": [
     "2026-12-26"
   ],
-  "changes": []
+  "changes": [
+    {
+      "ts": "2026-12-27 02:05:05",
+      "date": "2026-12-27",
+      "pool_id": 67,
+      "pool_name": "月光光望天光",
+      "old_price": 334.0,
+      "new_price": 333.0,
+      "diff": -1.0,
+      "pct": -0.3,
+      "day_open_price": 334.0,
+      "day_cum_pct": -0.3,
+      "direction": "降價",
+      "rem": 144,
+      "total": 150,
+      "real_roi": 75.2,
+      "hybrid_roi": 77.6,
+      "nominal_roi": 70.7,
+      "muted": false,
+      "alerted": false,
+      "alert_reason": ""
+    },
+    {
+      "ts": "2026-12-27 02:05:05",
+      "date": "2026-12-27",
+      "pool_id": 60,
+      "pool_name": "萬聖夜魘 百鬼夜行",
+      "old_price": 774.0,
+      "new_price": 775.0,
+      "diff": 1.0,
+      "pct": 0.13,
+      "day_open_price": 774.0,
+      "day_cum_pct": 0.13,
+      "direction": "漲價",
+      "rem": 185,
+      "total": 200,
+      "real_roi": 74.3,
+      "hybrid_roi": 74.3,
+      "nominal_roi": 73.5,
+      "muted": false,
+      "alerted": false,
+      "alert_reason": ""
+    }
+  ]
 }
