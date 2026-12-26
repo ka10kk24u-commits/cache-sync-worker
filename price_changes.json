@@ -77,6 +77,8 @@
     }
   },
   "daily_drop_alerted_ref": {},
-  "sent_report_dates": [],
+  "sent_report_dates": [
+    "2026-12-26"
+  ],
   "changes": []
 }
