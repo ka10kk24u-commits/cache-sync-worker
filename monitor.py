@@ -25,6 +25,7 @@ from market_prices import (
     parse_voucher_coins,
     is_bulk_card,
 )
+from price_report import PriceChangeTracker, PRICE_HISTORY_FILE
 
 # 從環境變數安全讀取金鑰
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
@@ -48,6 +49,7 @@ DEFAULT_STATE = {
     "watched_pool_ids": [68, 74],
     "alarm_roi_threshold": 95.0,
     "alarm_delta_roi": 6.0,
+    "price_drop_alert_pct": 30.0,
     "pc_pack_value": 15.0,
     "diamond_rate": 0.80,
     "sell_net_rate": 0.90,
@@ -123,6 +125,8 @@ def load_state() -> dict:
                 state["watched_pool_ids"] = [int(x) for x in (raw_watch if isinstance(raw_watch, list) else [68, 74])]
                 state["alarm_roi_threshold"] = _safe_float(state.get("alarm_roi_threshold"), 95.0)
                 state["alarm_delta_roi"] = _safe_float(state.get("alarm_delta_roi"), 6.0)
+                drop_pct = _safe_float(state.get("price_drop_alert_pct"), 30.0)
+                state["price_drop_alert_pct"] = drop_pct if 1.0 <= drop_pct <= 95.0 else 30.0
                 state["pc_pack_value"] = _safe_float(state.get("pc_pack_value"), 15.0)
                 d_rate = _safe_float(state.get("diamond_rate"), 0.80)
                 state["diamond_rate"] = d_rate if 0.1 <= d_rate <= 1.0 else 0.80
@@ -181,6 +185,7 @@ MUTED_POOL_IDS = set(int(x) for x in _init_state["muted_pool_ids"])
 WATCHED_POOL_IDS = set(int(x) for x in _init_state["watched_pool_ids"])
 ALARM_ROI_THRESHOLD = float(_init_state["alarm_roi_threshold"])
 ALARM_DELTA_ROI = float(_init_state["alarm_delta_roi"])
+PRICE_DROP_ALERT_PCT = float(_init_state["price_drop_alert_pct"])
 PC_PACK_VALUE = float(_init_state["pc_pack_value"])
 DIAMOND_RATE = float(_init_state["diamond_rate"])
 SELL_NET_RATE = float(_init_state["sell_net_rate"])
@@ -206,6 +211,7 @@ def get_session() -> cffi_requests.Session:
 
 
 market_cache = MarketPriceCache(MARKET_FILE)
+price_tracker = PriceChangeTracker(PRICE_HISTORY_FILE)
 last_scan_error = ""
 latest_pools = []
 _pool_snapshot_cache = {}  # pid -> {"sig": tuple, "info": dict, "meta": dict, "ts": float}
@@ -224,6 +230,7 @@ def save_state(sync_git: bool = True, force_git: bool = False):
         "watched_pool_ids": sorted(list(WATCHED_POOL_IDS)),
         "alarm_roi_threshold": round(_safe_float(ALARM_ROI_THRESHOLD, 95.0), 2),
         "alarm_delta_roi": round(_safe_float(ALARM_DELTA_ROI, 6.0), 2),
+        "price_drop_alert_pct": round(_safe_float(PRICE_DROP_ALERT_PCT, 30.0), 2),
         "pc_pack_value": round(_safe_float(PC_PACK_VALUE, 15.0), 2),
         "diamond_rate": round(_safe_float(DIAMOND_RATE, 0.80), 3),
         "sell_net_rate": round(_safe_float(SELL_NET_RATE, 0.90), 3),
@@ -268,6 +275,10 @@ def save_state(sync_git: bool = True, force_git: bool = False):
         safe_print(f"[State] Local write failed: {type(e).__name__}")
         return
 
+    if price_tracker.dirty or not os.path.exists(PRICE_HISTORY_FILE):
+        if price_tracker.save():
+            _state_dirty = True
+
     if not (sync_git and os.getenv("GITHUB_ACTIONS") == "true"):
         return
     now_ts = time.time()
@@ -275,7 +286,10 @@ def save_state(sync_git: bool = True, force_git: bool = False):
         return
 
     try:
-        subprocess.run(["git", "add", STATE_FILE], timeout=15, check=True, capture_output=True)
+        files_to_add = [STATE_FILE]
+        if os.path.exists(PRICE_HISTORY_FILE):
+            files_to_add.append(PRICE_HISTORY_FILE)
+        subprocess.run(["git", "add"] + files_to_add, timeout=15, check=True, capture_output=True)
         status_res = subprocess.run(["git", "diff", "--staged", "--quiet"], timeout=10)
         if status_res.returncode == 0:
             _state_dirty = False
@@ -480,6 +494,37 @@ def send_tg(text: str, reply_to_message_id: int = None):
             safe_print(f"[Notify] Error: {type(e).__name__}")
 
 
+def send_tg_document(file_bytes: bytes, filename: str, caption: str = "", reply_to_message_id: int = None) -> bool:
+    """透過 Telegram sendDocument 傳送檔案（如每日價格變更 Excel）"""
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        safe_print("[NotifyDoc] Credentials not configured; skipping dispatch.")
+        return False
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendDocument"
+    data = {
+        "chat_id": TG_CHAT_ID,
+        "parse_mode": "HTML",
+    }
+    if caption:
+        data["caption"] = split_tg_html(caption, 1000)[0]
+    if reply_to_message_id:
+        data["reply_to_message_id"] = reply_to_message_id
+    files = {
+        "document": (
+            filename,
+            file_bytes,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    }
+    try:
+        r = requests.post(url, data=data, files=files, timeout=30)
+        if r.status_code == 200:
+            return True
+        safe_print(f"[NotifyDoc] HTTP {r.status_code}")
+    except Exception as e:
+        safe_print(f"[NotifyDoc] Error: {type(e).__name__}")
+    return False
+
+
 def setup_tg_commands():
     """啟動時自動註冊指令選單"""
     if not TG_BOT_TOKEN:
@@ -492,8 +537,9 @@ def setup_tg_commands():
         {"command": "snipe", "description": "查看實卡撿漏指數 ΔROI Top 5"},
         {"command": "top", "description": "全站帳面回本率 Top 10 (並列三軌指標)"},
         {"command": "daily", "description": "查看每日任務與限抽福利池狀態"},
+        {"command": "excel", "description": "📊 下載每日單抽價格變更 Excel 報表"},
         {"command": "status", "description": "查看監控設定、狙擊清單、市價覆蓋率與狀態"},
-        {"command": "help", "description": "完整指令說明 (/sim, /watch, /price, /coincost 等)"}
+        {"command": "help", "description": "完整指令說明 (/sim, /watch, /excel, /drop 等)"}
     ]
     try:
         r = requests.post(url, json={"commands": commands}, timeout=10)
@@ -950,9 +996,10 @@ def _extract_pool_sig(p_meta: dict) -> tuple[bool, int, tuple]:
         rem_raw = p_meta.get("card_inventory")
     up_str = str(p_meta.get("updated_at") or "").strip()
     drawn_str = str(p_meta.get("total_drawn") if p_meta.get("total_drawn") is not None else "")
+    price_str = str(p_meta.get("card_draw_price") if p_meta.get("card_draw_price") is not None else "")
     sig_valid = (rem_raw is not None) and bool(up_str)
     rem_int = int(_safe_float(rem_raw, -1.0)) if rem_raw is not None else -1
-    return sig_valid, rem_int, (str(rem_raw), up_str, drawn_str)
+    return sig_valid, rem_int, (str(rem_raw), up_str, drawn_str, price_str)
 
 
 def recalc_cached_pools() -> None:
@@ -1268,7 +1315,14 @@ def fast_snipe_check() -> list:
         is_new = (len(known_pool_ids) > 0 and pid_int not in known_pool_ids)
         is_relisted = (pid_int in offline_pool_ids)
         is_restock = (pid_int in sold_out_pool_ids and rem_int > 0)
-        is_price_drop = (prev_price > 0 and draw_price > 0 and draw_price <= prev_price - 1.0 and draw_price <= prev_price * 0.99)
+        drop_preview = price_tracker.evaluate_drop_alert(
+            pid_int,
+            prev_price,
+            draw_price,
+            threshold_pct=PRICE_DROP_ALERT_PCT,
+            dry_run=True,
+        )
+        is_price_drop = bool(drop_preview["should_alert"])
         watched_rem_changed = (pid_int in WATCHED_POOL_IDS and prev_rem is not None and rem_int >= 0 and rem_int != prev_rem)
         is_priority = (
             pid_int in WATCHED_POOL_IDS
@@ -2070,6 +2124,128 @@ def handle_refresh() -> str:
     )
 
 
+def handle_drop(arg: str) -> str:
+    global PRICE_DROP_ALERT_PCT
+    if not arg:
+        return (
+            f"📉 目前單抽降價即時通知門檻：<b>≥ {PRICE_DROP_ALERT_PCT:.1f}%</b>\n"
+            f"（同時涵蓋單次跌幅或當日累積跌幅，其餘微小調價皆靜默記錄進每日 Excel）\n"
+            f"💡 修改方式：輸入 <code>/drop 30</code>"
+        )
+    try:
+        val = float(arg.replace("%", "").strip())
+        if not math.isfinite(val) or not (1.0 <= val <= 95.0):
+            return "⚠️ 降價通知門檻請介於 1% 至 95% 之間（例如 <code>/drop 30</code>）"
+        PRICE_DROP_ALERT_PCT = round(val, 1)
+        save_state(sync_git=True, force_git=True)
+        return (
+            f"📉 已將單抽降價即時通知門檻修改為：<b>≥ {PRICE_DROP_ALERT_PCT:.1f}%</b>\n"
+            f"（未達門檻之價格變動仍會完整記錄於每日 Excel 報表）\n"
+            f"<i>(已同步至 GitHub 永久記憶)</i>"
+        )
+    except Exception:
+        return "⚠️ 請輸入有效的百分比數值，例如：<code>/drop 30</code>"
+
+
+def send_price_excel_report(
+    date_str: str,
+    *,
+    is_scheduled: bool = False,
+    reply_to_message_id: int = None,
+) -> tuple[bool, str]:
+    """
+    產出並發送指定日期的單抽價格變更 Excel 報表。
+    回傳 (sent_ok, fallback_text)。
+    """
+    xlsx_bytes, summary = price_tracker.build_daily_excel(
+        date_str,
+        alert_threshold_pct=PRICE_DROP_ALERT_PCT,
+    )
+    total_ch = summary["total_changes"]
+
+    if total_ch == 0:
+        if is_scheduled:
+            msg = (
+                f"📊 <b>每日價格變更彙整 ({date_str})</b>\n\n"
+                f"昨日全站共記錄 <b>0 筆</b>單抽價格變動，無需產生 Excel 檔案。\n"
+                f"💡 <i>即時降價警報門檻維持 ≥ {PRICE_DROP_ALERT_PCT:.0f}%，隨時可輸入 <code>/excel</code> 查看當日最新紀錄。</i>"
+            )
+            send_tg(msg)
+            return True, ""
+        avail = price_tracker.get_available_dates()[:7]
+        avail_str = "、".join(f"<code>{d}</code>" for d in avail) if avail else "尚無紀錄"
+        return False, (
+            f"📊 <b>{date_str}</b> 目前沒有單抽價格變動紀錄。\n"
+            f"📅 近期有紀錄之日期：{avail_str}\n"
+            f"💡 可輸入 <code>/excel today</code>、<code>/excel yesterday</code> 或 <code>/excel YYYY-MM-DD</code>"
+        )
+
+    max_drop = summary.get("max_drop_pool")
+    max_drop_line = ""
+    if max_drop:
+        max_drop_line = (
+            f"\n🏆 最大累積跌幅：<b>#{max_drop['pool_id']} {esc(max_drop['pool_name'])}</b> "
+            f"(${max_drop['open_price']:.0f} → ${max_drop['close_price']:.0f}，<b>{max_drop['day_cum_pct']:+.1f}%</b>)"
+        )
+
+    title_prefix = "📊 <b>每日單抽價格變更結算報表</b>" if is_scheduled else "📊 <b>單抽價格變更 Excel 報表</b>"
+    caption = (
+        f"{title_prefix} (<code>{date_str}</code>)\n"
+        f"• 變動總筆數：<b>{total_ch}</b> 筆（涉及 <b>{summary['pool_count']}</b> 池：降價 {summary['dropped_pool_count']} 池 / 漲價 {summary['risen_pool_count']} 池）\n"
+        f"• 觸發 ≥{PRICE_DROP_ALERT_PCT:.0f}% 即時降價警報：<b>{summary['alert_events']}</b> 次"
+        f"{max_drop_line}\n"
+        f"📎 內含「每日彙整」與「變更明細」兩個工作表。"
+    )
+    filename = f"lucku_price_changes_{date_str}.xlsx"
+    ok = send_tg_document(xlsx_bytes, filename, caption=caption, reply_to_message_id=reply_to_message_id)
+    if ok:
+        return True, ""
+    return False, f"⚠️ 傳送 <code>{filename}</code> 至 Telegram 失敗，請稍後再試。"
+
+
+def check_and_send_daily_price_excel(now_hk: datetime = None) -> bool:
+    """每日 00:05 HKT 後自動結算前一日單抽價格變更並發送 Excel（跨班次防重不漏寄）"""
+    pending_date = price_tracker.get_pending_report_date(now_hk=now_hk)
+    if not pending_date:
+        return False
+    safe_print(f"[PriceExcel] Sending scheduled daily report for {pending_date}...")
+    sent_ok, _ = send_price_excel_report(pending_date, is_scheduled=True)
+    if sent_ok:
+        price_tracker.mark_report_sent(pending_date)
+        save_state(sync_git=True, force_git=True)
+        safe_print(f"[PriceExcel] Daily report for {pending_date} sent and recorded.")
+        return True
+    safe_print(f"[PriceExcel] Failed to send daily report for {pending_date}; will retry.")
+    return False
+
+
+def handle_excel(arg: str, reply_to_message_id: int = None) -> str:
+    now_hk = datetime.now(HK_TZ)
+    raw = (arg or "").strip().lower()
+    if not raw or raw in ("today", "今日", "今天"):
+        target_date = now_hk.strftime("%Y-%m-%d")
+    elif raw in ("yesterday", "昨日", "昨天", "y"):
+        target_date = (now_hk - timedelta(days=1)).strftime("%Y-%m-%d")
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        target_date = raw
+    else:
+        return (
+            "⚠️ 日期格式錯誤！請使用：\n"
+            "• <code>/excel</code>（下載今日價格變更表）\n"
+            "• <code>/excel yesterday</code>（下載昨日價格變更表）\n"
+            "• <code>/excel 2026-12-26</code>（下載指定日期）"
+        )
+
+    sent_ok, err_msg = send_price_excel_report(
+        target_date,
+        is_scheduled=False,
+        reply_to_message_id=reply_to_message_id,
+    )
+    if sent_ok:
+        return ""
+    return err_msg
+
+
 def handle_status(start_ts: float, end_ts: float) -> str:
     remaining_sec = max(0, int(end_ts - time.time()))
     rem_min = remaining_sec // 60
@@ -2081,6 +2257,8 @@ def handle_status(start_ts: float, end_ts: float) -> str:
     active_cnt = len([p for p in latest_pools if p["rem"] > 0 and p["first_tag_rem"] > 0])
     alerted_cnt = len(alerted_history)
     offline_cnt = len(offline_pool_ids)
+    today_str = datetime.now(HK_TZ).strftime("%Y-%m-%d")
+    today_price_changes = len(price_tracker.get_changes_for_date(today_str))
 
     m_stats = market_cache.data.get("stats") or {}
     m_ver = m_stats.get("verified", 0)
@@ -2094,6 +2272,7 @@ def handle_status(start_ts: float, end_ts: float) -> str:
         f"🔭 <b>高頻狙擊清單：</b> {watch_str}\n"
         f"🎯 <b>實卡高回本警報門檻：</b> 實卡 ROI >= {ALARM_ROI_THRESHOLD:.1f}% (或套利 ROI >= {max(ALARM_ROI_THRESHOLD + 5.0, 100.0):.1f}%)\n"
         f"⚡ <b>實卡撿漏警報門檻：</b> 實卡 ΔROI >= +{ALARM_DELTA_ROI:.1f}% (且實卡 ROI >= 85%)\n"
+        f"📉 <b>單抽降價警報門檻：</b> ≥ {PRICE_DROP_ALERT_PCT:.1f}% (單次或當日累積) ｜ 今日已記 <b>{today_price_changes}</b> 筆變動 (00:05 HKT 寄 Excel)\n"
         f"🧹 <b>掃尾實卡變現淨得率：</b> {SELL_NET_RATE:.2f} (扣 {(1 - SELL_NET_RATE)*100:.0f}% 手續費/折價)\n"
         f"🪙 <b>有效進幣成本係數：</b> {COIN_COST_RATE:.3f} | ♻️ <b>退鑽率：</b> {DIAMOND_RATE:.2f} | 📦 <b>散包：</b> ${PC_PACK_VALUE:.1f}\n"
         f"🏷️ <b>自訂估值覆寫：</b> {custom_str} | 🔇 <b>靜音名單：</b> {muted_str}\n"
@@ -2114,6 +2293,8 @@ def handle_help() -> str:
         "🎯 <code>/snipe</code> - 實卡撿漏指數 ΔROI Top 5 (剔除灌水之真大獎沉底)\n"
         "🏆 <code>/top</code> - 全站帳面回本率 Top 10 (並列三軌與包池指標)\n"
         "🎁 <code>/daily</code> - 每日任務 / 福利限抽卡池狀態\n"
+        "📊 <code>/excel [today|yesterday|YYYY-MM-DD]</code> - 立即下載單抽價格變更 Excel (每日 00:05 HKT 自動寄送昨日彙整)\n"
+        "📉 <code>/drop &lt;百分比&gt;</code> - 設定單抽降價即時警報門檻 (預設 30%，涵蓋單次與當日累積)\n"
         "🔍 <code>/pool &lt;ID&gt;</code> (或直接傳數字如 <code>71</code>) - 單池庫存、解鎖門檻與提貨/退鑽建議\n"
         f"🔭 <code>/watch &lt;ID&gt;</code> / <code>/unwatch &lt;ID&gt;</code> - {FAST_SCAN_INTERVAL_SEC} 秒高頻狙擊與補貨追蹤名單\n"
         "🏷️ <code>/price &lt;關鍵詞&gt; &lt;港元&gt;</code> - 自訂卡片實值 (如 <code>/price 隨機PSA10 115</code>)\n"
@@ -2125,7 +2306,7 @@ def handle_help() -> str:
     )
 
 
-def dispatch_tg_command(raw_text: str, start_ts: float, end_ts: float) -> str:
+def dispatch_tg_command(raw_text: str, start_ts: float, end_ts: float, reply_to_message_id: int = None) -> str:
     text = raw_text.strip()
     if not text:
         return ""
@@ -2154,6 +2335,10 @@ def dispatch_tg_command(raw_text: str, start_ts: float, end_ts: float) -> str:
         return handle_snipe()
     elif cmd == "/daily":
         return handle_daily()
+    elif cmd == "/excel":
+        return handle_excel(arg, reply_to_message_id=reply_to_message_id)
+    elif cmd == "/drop":
+        return handle_drop(arg)
     elif cmd == "/pool":
         if arg.isascii() and arg.isdigit():
             return get_pool_detail(int(arg))
@@ -2258,11 +2443,43 @@ def evaluate_pool_alerts(pools: list) -> bool:
             last_rems[pid] = cur_rem
             state_changed = True
 
-        # 追蹤單抽降價
+        # 追蹤單抽價格變動：全量寫入每日 Excel 紀錄，僅降幅 >= PRICE_DROP_ALERT_PCT (單次或當日累積) 才即時通知
+        now_hk = datetime.now(HK_TZ)
+        today_str = now_hk.strftime("%Y-%m-%d")
         prev_price = last_prices.get(pid, 0.0)
         cur_price = p["price"]
-        is_price_drop = (prev_price > 0 and cur_price > 0 and cur_price <= prev_price - 1.0 and cur_price <= prev_price * 0.99)
+        if cur_price > 0:
+            price_tracker.ensure_day_open(today_str, pid, prev_price if prev_price > 0 else cur_price)
+
+        drop_eval = {"should_alert": False, "reason": "", "single_drop_pct": 0.0, "cum_drop_pct": 0.0, "day_open": prev_price}
+        is_price_drop = False
         if cur_price > 0 and abs(cur_price - prev_price) >= 0.01:
+            if prev_price > 0:
+                drop_eval = price_tracker.evaluate_drop_alert(
+                    pid,
+                    prev_price,
+                    cur_price,
+                    threshold_pct=PRICE_DROP_ALERT_PCT,
+                    date_str=today_str,
+                    dry_run=False,
+                )
+                can_notify_pool = (not is_muted) and (cur_rem > 0) and (p["first_tag_rem"] > 0)
+                is_price_drop = bool(drop_eval["should_alert"]) and can_notify_pool
+                price_tracker.record_price_change(
+                    pool_id=pid,
+                    pool_name=p.get("name") or f"Pool #{pid}",
+                    old_price=prev_price,
+                    new_price=cur_price,
+                    rem=cur_rem,
+                    total=int(p.get("total") or 0),
+                    real_roi=p.get("real_roi", 0.0),
+                    hybrid_roi=p.get("hybrid_roi", 0.0),
+                    nominal_roi=p.get("roi", 0.0),
+                    muted=is_muted,
+                    alerted=is_price_drop,
+                    alert_reason=drop_eval.get("reason", "") if is_price_drop else "",
+                    now_hk=now_hk,
+                )
             last_prices[pid] = cur_price
             state_changed = True
 
@@ -2320,7 +2537,14 @@ def evaluate_pool_alerts(pools: list) -> bool:
                 elif is_restock:
                     title = f"🚨 🔄 <b>卡池「補貨重開」秒報！(0 → {p['rem']} 張 | 實卡 {p['real_roi']:.1f}%)</b>"
                 elif is_price_drop:
-                    title = f"📉 💰 <b>卡池「單抽降價」警報！(${prev_price:.0f} → ${cur_price:.0f} | 實卡 {p['real_roi']:.1f}%)</b>"
+                    s_pct = drop_eval.get("single_drop_pct", 0.0)
+                    c_pct = drop_eval.get("cum_drop_pct", 0.0)
+                    d_open = drop_eval.get("day_open", prev_price)
+                    if drop_eval.get("reason") == "cumulative":
+                        drop_detail = f"今開 ${d_open:.0f} → ${cur_price:.0f}，當日累降 -{c_pct:.1f}%"
+                    else:
+                        drop_detail = f"${prev_price:.0f} → ${cur_price:.0f}，單次 -{s_pct:.1f}% / 當日 -{c_pct:.1f}%"
+                    title = f"📉 🚨 <b>卡池「大降價 ≥{PRICE_DROP_ALERT_PCT:.0f}%」警報！({drop_detail} | 實卡 {p['real_roi']:.1f}%)</b>"
                 elif is_watched_started:
                     drawn_now = prev_rem - cur_rem
                     bonus_tag = ""
@@ -2409,6 +2633,7 @@ def main():
             for off_pid in (known_pool_ids - seen_init):
                 offline_pool_ids.add(off_pid)
                 alerted_history.pop(off_pid, None)
+            today_init_str = datetime.now(HK_TZ).strftime("%Y-%m-%d")
             for p in pools:
                 pid = p["id"]
                 known_pool_ids.add(pid)
@@ -2419,6 +2644,8 @@ def main():
                     sold_out_pool_ids.add(pid)
                 if p["price"] > 0 and pid not in last_prices:
                     last_prices[pid] = p["price"]
+                if p["price"] > 0:
+                    price_tracker.ensure_day_open(today_init_str, pid, p["price"])
                 if pid not in last_rems:
                     last_rems[pid] = int(p["rem"])
             initial_state_dirty = True
@@ -2429,8 +2656,9 @@ def main():
             if evaluate_pool_alerts(pools):
                 initial_state_dirty = True
 
-        if initial_state_dirty:
+        if initial_state_dirty or price_tracker.dirty:
             save_state(sync_git=True, force_git=True)
+        check_and_send_daily_price_excel()
 
         active = [
             p for p in pools
@@ -2506,8 +2734,9 @@ def main():
                         silent=False,
                     )
                 al_changed = evaluate_pool_alerts(pools) if pools else False
-                if off_changed or al_changed:
+                if off_changed or al_changed or price_tracker.dirty:
                     save_state(sync_git=True, force_git=False)
+                check_and_send_daily_price_excel()
 
             # B. 每 20 秒輕量級高頻狙擊（1 次列表請求偵測下架/重開/補貨/開抽/降價/小池異動）
             elif now - last_fast_ts >= FAST_SCAN_INTERVAL_SEC:
@@ -2515,11 +2744,11 @@ def main():
                 changed_pools = fast_snipe_check()
                 if changed_pools:
                     safe_print(f"[FastSnipe] Updated {[p['id'] for p in changed_pools]}")
-                    if evaluate_pool_alerts(changed_pools):
+                    if evaluate_pool_alerts(changed_pools) or price_tracker.dirty:
                         save_state(sync_git=True, force_git=False)
 
-            # C. 若有待推送之節流 state.json 變更且已過 5 分鐘冷卻，背景同步一次
-            if _state_dirty and (time.time() - _last_git_sync_ts >= STATE_GIT_SYNC_INTERVAL_SEC):
+            # C. 若有待推送之節流 state.json / price_changes.json 變更且已過 5 分鐘冷卻，背景同步一次
+            if (_state_dirty or price_tracker.dirty) and (time.time() - _last_git_sync_ts >= STATE_GIT_SYNC_INTERVAL_SEC):
                 save_state(sync_git=True, force_git=True)
 
             # D. 在空檔進行 Telegram getUpdates 長輪詢 (timeout <= 5s)
@@ -2548,7 +2777,7 @@ def main():
                     continue
 
                 msg_id = msg.get("message_id")
-                reply = dispatch_tg_command(text, start_ts, end_ts)
+                reply = dispatch_tg_command(text, start_ts, end_ts, reply_to_message_id=msg_id)
                 if reply:
                     send_tg(reply, reply_to_message_id=msg_id)
 
@@ -2557,7 +2786,7 @@ def main():
             time.sleep(2)
 
     # 結束班次或收到 SIGTERM 前，確保所有待寫入之狀態必同步回 GitHub
-    if _state_dirty or _stop_requested:
+    if _state_dirty or price_tracker.dirty or _stop_requested:
         safe_print("[Shutdown] Flushing state before exit...")
         save_state(sync_git=True, force_git=True)
 
